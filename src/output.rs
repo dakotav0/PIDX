@@ -130,8 +130,8 @@ fn section_type(profile: &ProfileDocument) -> Option<String> {
     let mut lines = vec![
         format!("**{}**", pt.summary()),
         String::new(),
-        format!("| dimension | λ | trait |"),
-        format!("|-----------|------|-------|"),
+        "| dimension | λ | trait |".to_string(),
+        "|-----------|------|-------|".to_string(),
         format!("| identity  | {:.4} | {stability} |", pt.identity_decay),
         format!("| signal    | {:.4} | {signal} |", pt.signal_decay),
         format!("| working   | {:.4} | — |", pt.working_decay),
