@@ -67,7 +67,7 @@ Add to your MCP client config (e.g. `.vscode/mcp.json`):
 }
 ```
 
-The server exposes 22 tools grouped as read, write, and lifecycle. See [pidx-agent-guide.md](pidx-mcp/pidx-agent-guide.md) for the agent-facing workflow guide.
+The server exposes 23 tools grouped as read, write, and lifecycle. See [pidx-agent-guide.md](pidx-mcp/pidx-agent-guide.md) for the agent-facing workflow guide.
 
 ## Project layout
 
