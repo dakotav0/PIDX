@@ -19,8 +19,12 @@
 //! - Calibration file (`calibration.yml`) makes `hardening_multiplier` and
 //!   `max_weight` configurable per domain.
 
+use std::collections::HashSet;
+
+use super::decay::FieldClass;
 use super::observation::{Observation, ObservationField, ObservationStatus, ObservationValue};
 use super::profile::ProfileDocument;
+use super::semantic::SemanticHints;
 
 // ── ReinforcementConfig ──────────────────────────────────────────────────────
 
@@ -58,47 +62,87 @@ pub struct ReinforcementResult {
 
 // ── Core: reinforce after ingestion ──────────────────────────────────────────
 
-/// Match newly ingested observations against existing confirmed ones and
-/// apply hardening (weight bump) to matched pairs.
+/// Normalize a field path to its field family for reinforcement matching.
 ///
-/// Called after `ingest_bridge_packet()` finishes processing the observations
-/// array — at that point all new observations are in the profile as `Proposed`
-/// or `Confirmed` (if auto-confirmed). This function finds the overlap between
-/// the just-ingested batch and the pre-existing confirmed observations and
-/// reinforces the matches.
+/// - `"identity.core[0]"` or `"identity.core.0"` → `"identity.core"`
+/// - `"extra.moment[2]"` or `"extra.moment.2"` → `"extra.moment"`
+/// - `"working.mode"` → `"working.mode"`
+fn field_family(path: &str) -> String {
+    if let Some(stripped) = path.strip_suffix(']') {
+        if let Some((prefix, _)) = stripped.rsplit_once('[') {
+            return prefix.to_string();
+        }
+    }
+    if let Some((prefix, tail)) = path.rsplit_once('.') {
+        if tail.parse::<usize>().is_ok() {
+            return prefix.to_string();
+        }
+    }
+    path.to_string()
+}
+
+/// Map a field family / path to its `FieldClass` for calibration lookup.
+pub fn field_class_for_path(path: &str) -> FieldClass {
+    let fam = field_family(path);
+    if fam.starts_with("identity.") {
+        FieldClass::Identity
+    } else if fam == "domains" {
+        FieldClass::Domain
+    } else if fam == "values" {
+        FieldClass::Value
+    } else if fam.starts_with("signals.") {
+        FieldClass::Signal
+    } else if fam.starts_with("working.") {
+        FieldClass::Working
+    } else if fam == "register.evidence" {
+        FieldClass::Register
+    } else {
+        FieldClass::Extra
+    }
+}
+
+fn value_key(val: &ObservationValue) -> String {
+    match val {
+        ObservationValue::Text(s) => s.trim().to_lowercase(),
+        ObservationValue::Domain(d) => d.label.trim().to_lowercase(),
+        ObservationValue::Number(n) => format!("{:.6}", n),
+    }
+}
+
+/// Match newly ingested observations against existing confirmed ones in the
+/// SAME field family and apply hardening (weight bump) to matched pairs.
 ///
-/// Reinforcement does NOT auto-confirm proposed observations; it only acts on
-/// observations that were already confirmed before this packet arrived and that
-/// have a matching value in the new batch.
+/// When `new_packet_session_ref` is non-empty, only proposed observations from
+/// that session are used as reinforcement triggers, and confirmed observations
+/// from that same session are skipped (preventing self-reinforcement).
+///
+/// When `config` is `None`, per-domain `hardening_multiplier` and `max_weight`
+/// are resolved from `profile.meta.calibration` (falling back to defaults).
 pub fn reinforce_after_ingest(
     profile: &mut ProfileDocument,
     config: Option<&ReinforcementConfig>,
-    _new_packet_session_ref: &str,
+    new_packet_session_ref: &str,
 ) -> ReinforcementResult {
-    let default_cfg = ReinforcementConfig::default();
-    let cfg = config.unwrap_or(&default_cfg);
     let mut result = ReinforcementResult::default();
 
-    // ── Phase 1: Collect paths and values of confirmed observations ──
-    // Store (path, value_as_string, obs_index) — no references into profile.
-    let mut confirmed_pairs: Vec<(String, String, usize)> = Vec::new();
-
-    fn value_key(val: &ObservationValue) -> String {
-        match val {
-            ObservationValue::Text(s) => s.trim().to_lowercase(),
-            ObservationValue::Domain(d) => d.label.trim().to_lowercase(),
-            ObservationValue::Number(n) => format!("{:.6}", n),
-        }
-    }
+    // ── Phase 1: Collect confirmed observations: (indexed_path, family, value_key, session_ref, obs_idx) ──
+    let mut confirmed_items: Vec<(String, String, String, String, usize)> = Vec::new();
 
     fn collect_confirmed(
-        prefix: &str,
+        path: &str,
         field: &ObservationField,
-        out: &mut Vec<(String, String, usize)>,
+        out: &mut Vec<(String, String, String, String, usize)>,
     ) {
+        let fam = field_family(path);
         for (obs_idx, obs) in field.observations.iter().enumerate() {
             if obs.status == ObservationStatus::Confirmed {
-                out.push((prefix.to_string(), value_key(&obs.value), obs_idx));
+                out.push((
+                    path.to_string(),
+                    fam.clone(),
+                    value_key(&obs.value),
+                    obs.source.session_ref.clone(),
+                    obs_idx,
+                ));
             }
         }
     }
@@ -106,14 +150,16 @@ pub fn reinforce_after_ingest(
     fn collect_slice(
         prefix: &str,
         fields: &[ObservationField],
-        out: &mut Vec<(String, String, usize)>,
+        out: &mut Vec<(String, String, String, String, usize)>,
     ) {
         for (field_idx, field) in fields.iter().enumerate() {
             for (obs_idx, obs) in field.observations.iter().enumerate() {
                 if obs.status == ObservationStatus::Confirmed {
                     out.push((
                         format!("{prefix}[{field_idx}]"),
+                        prefix.to_string(),
                         value_key(&obs.value),
+                        obs.source.session_ref.clone(),
                         obs_idx,
                     ));
                 }
@@ -124,126 +170,419 @@ pub fn reinforce_after_ingest(
     collect_slice(
         "identity.core",
         &profile.identity.core,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
     collect_confirmed(
         "identity.reasoning.style",
         &profile.identity.reasoning.style,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
     collect_confirmed(
         "identity.reasoning.pattern",
         &profile.identity.reasoning.pattern,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
     collect_confirmed(
         "identity.reasoning.intake",
         &profile.identity.reasoning.intake,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
     collect_confirmed(
         "identity.reasoning.stance",
         &profile.identity.reasoning.stance,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
-    collect_slice("domains", &profile.domains, &mut confirmed_pairs);
-    collect_slice("values", &profile.values, &mut confirmed_pairs);
+    collect_slice("domains", &profile.domains, &mut confirmed_items);
+    collect_slice("values", &profile.values, &mut confirmed_items);
     collect_slice(
         "signals.phrases",
         &profile.signals.phrases,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
     collect_slice(
         "signals.avoidances",
         &profile.signals.avoidances,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
     collect_slice(
         "signals.rhythms",
         &profile.signals.rhythms,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
     collect_slice(
         "signals.framings",
         &profile.signals.framings,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
-    collect_confirmed("working.mode", &profile.working.mode, &mut confirmed_pairs);
-    collect_confirmed("working.pace", &profile.working.pace, &mut confirmed_pairs);
+    collect_confirmed("working.mode", &profile.working.mode, &mut confirmed_items);
+    collect_confirmed("working.pace", &profile.working.pace, &mut confirmed_items);
     collect_confirmed(
         "working.feedback",
         &profile.working.feedback,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
     collect_confirmed(
         "working.pattern",
         &profile.working.pattern,
-        &mut confirmed_pairs,
+        &mut confirmed_items,
     );
+    for (key, fields) in &profile.extra {
+        collect_slice(&format!("extra.{key}"), fields, &mut confirmed_items);
+    }
 
-    // ── Phase 2: Collect proposed values ──
-    let mut proposed_keys: Vec<String> = Vec::new();
+    // ── Phase 2: Collect proposed values scoped by field family (+ session_ref when given) ──
+    let mut proposed_items: Vec<(String, String)> = Vec::new();
+    let scope_session = !new_packet_session_ref.is_empty();
 
-    fn collect_proposed(field: &ObservationField, out: &mut Vec<String>) {
+    fn collect_proposed(
+        family: &str,
+        field: &ObservationField,
+        session_filter: Option<&str>,
+        out: &mut Vec<(String, String)>,
+    ) {
         for obs in &field.observations {
-            if obs.status == ObservationStatus::Proposed {
-                out.push(value_key(&obs.value));
+            if obs.status == ObservationStatus::Proposed
+                && session_filter.is_none_or(|s| obs.source.session_ref == s)
+            {
+                out.push((family.to_string(), value_key(&obs.value)));
             }
         }
     }
 
+    let sf = scope_session.then_some(new_packet_session_ref);
     for field in &profile.identity.core {
-        collect_proposed(field, &mut proposed_keys);
+        collect_proposed("identity.core", field, sf, &mut proposed_items);
     }
     for field in &profile.domains {
-        collect_proposed(field, &mut proposed_keys);
+        collect_proposed("domains", field, sf, &mut proposed_items);
     }
     for field in &profile.values {
-        collect_proposed(field, &mut proposed_keys);
+        collect_proposed("values", field, sf, &mut proposed_items);
     }
     for field in &profile.signals.phrases {
-        collect_proposed(field, &mut proposed_keys);
+        collect_proposed("signals.phrases", field, sf, &mut proposed_items);
     }
     for field in &profile.signals.avoidances {
-        collect_proposed(field, &mut proposed_keys);
+        collect_proposed("signals.avoidances", field, sf, &mut proposed_items);
     }
     for field in &profile.signals.rhythms {
-        collect_proposed(field, &mut proposed_keys);
+        collect_proposed("signals.rhythms", field, sf, &mut proposed_items);
     }
     for field in &profile.signals.framings {
-        collect_proposed(field, &mut proposed_keys);
+        collect_proposed("signals.framings", field, sf, &mut proposed_items);
     }
-    collect_proposed(&profile.working.mode, &mut proposed_keys);
-    collect_proposed(&profile.working.pace, &mut proposed_keys);
-    collect_proposed(&profile.working.feedback, &mut proposed_keys);
-    collect_proposed(&profile.working.pattern, &mut proposed_keys);
-    collect_proposed(&profile.identity.reasoning.style, &mut proposed_keys);
-    collect_proposed(&profile.identity.reasoning.pattern, &mut proposed_keys);
-    collect_proposed(&profile.identity.reasoning.intake, &mut proposed_keys);
-    collect_proposed(&profile.identity.reasoning.stance, &mut proposed_keys);
+    collect_proposed(
+        "working.mode",
+        &profile.working.mode,
+        sf,
+        &mut proposed_items,
+    );
+    collect_proposed(
+        "working.pace",
+        &profile.working.pace,
+        sf,
+        &mut proposed_items,
+    );
+    collect_proposed(
+        "working.feedback",
+        &profile.working.feedback,
+        sf,
+        &mut proposed_items,
+    );
+    collect_proposed(
+        "working.pattern",
+        &profile.working.pattern,
+        sf,
+        &mut proposed_items,
+    );
+    collect_proposed(
+        "identity.reasoning.style",
+        &profile.identity.reasoning.style,
+        sf,
+        &mut proposed_items,
+    );
+    collect_proposed(
+        "identity.reasoning.pattern",
+        &profile.identity.reasoning.pattern,
+        sf,
+        &mut proposed_items,
+    );
+    collect_proposed(
+        "identity.reasoning.intake",
+        &profile.identity.reasoning.intake,
+        sf,
+        &mut proposed_items,
+    );
+    collect_proposed(
+        "identity.reasoning.stance",
+        &profile.identity.reasoning.stance,
+        sf,
+        &mut proposed_items,
+    );
+    for (key, fields) in &profile.extra {
+        let fam = format!("extra.{key}");
+        for field in fields {
+            collect_proposed(&fam, field, sf, &mut proposed_items);
+        }
+    }
 
-    // ── Phase 3: Find matches ──
+    // ── Phase 3: Find same-family matches (excluding same-session confirmed) ──
     let mut reinforced_pairs: Vec<(String, usize)> = Vec::new();
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
 
-    for (c_path, c_val_key, c_obs_idx) in &confirmed_pairs {
-        if proposed_keys.iter().any(|p| _keys_match(p, c_val_key)) {
+    for (c_path, c_fam, c_val_key, c_session, c_obs_idx) in &confirmed_items {
+        if scope_session && c_session == new_packet_session_ref {
+            continue;
+        }
+        if proposed_items
+            .iter()
+            .any(|(p_fam, p_val)| p_fam == c_fam && _keys_match(p_val, c_val_key))
+            && seen.insert((c_path.clone(), *c_obs_idx))
+        {
             reinforced_pairs.push((c_path.clone(), *c_obs_idx));
         }
     }
 
-    // Count new (proposed but no confirmed match)
-    result.new_count = proposed_keys
+    result.new_count = proposed_items
         .iter()
-        .filter(|p| !confirmed_pairs.iter().any(|(_, ck, _)| _keys_match(p, ck)))
+        .filter(|(p_fam, p_val)| {
+            !confirmed_items
+                .iter()
+                .any(|(_, c_fam, c_val, _, _)| c_fam == p_fam && _keys_match(p_val, c_val))
+        })
         .count() as u32;
 
-    // ── Phase 4: Apply weight bumps (mutable pass — all immutable borrows dropped) ──
+    // ── Phase 4: Apply weight bumps (calibration-aware when config is None) ──
+    let cal_opt = profile.meta.calibration.clone();
     for (c_path, c_obs_idx) in &reinforced_pairs {
+        let fc = field_class_for_path(c_path);
+        let (hardening, max_w) = match config {
+            Some(cfg) => (cfg.hardening_multiplier, cfg.max_weight),
+            None => match cal_opt.as_ref() {
+                Some(cal) => (cal.hardening_for(fc), cal.max_weight_for(fc)),
+                None => {
+                    let def = ReinforcementConfig::default();
+                    (def.hardening_multiplier, def.max_weight)
+                }
+            },
+        };
         if let Some(obs) = _get_obs_mut(profile, c_path, *c_obs_idx) {
-            let hardening = cfg.hardening_multiplier;
-            let max_w = cfg.max_weight;
-            let new_weight = (obs.weight * hardening).min(max_w);
-            obs.weight = new_weight;
+            obs.weight = (obs.weight * hardening).min(max_w);
+            obs.revision = obs.revision.saturating_add(1);
+            result.reinforced += 1;
+        }
+    }
+
+    result
+}
+
+/// Reinforce existing confirmed observations directly from an explicit batch of
+/// `(field_path, value, session_ref)` entries from a newly ingested packet.
+///
+/// Unlike `reinforce_after_ingest`, this works even when incoming items were
+/// deduplicated (`DedupField`) or auto-confirmed (`deltas_flagged.confirm`),
+/// and supports optional `SemanticHints` equivalence matching.
+pub fn reinforce_from_batch(
+    profile: &mut ProfileDocument,
+    batch: &[(String, ObservationValue, String)],
+    config: Option<&ReinforcementConfig>,
+    hints: Option<&SemanticHints>,
+) -> ReinforcementResult {
+    if batch.is_empty() {
+        return ReinforcementResult::default();
+    }
+
+    let mut result = ReinforcementResult::default();
+    let mut confirmed_items: Vec<(String, String, ObservationValue, String, usize)> = Vec::new();
+
+    fn push_field(
+        path: &str,
+        fam: &str,
+        field: &ObservationField,
+        out: &mut Vec<(String, String, ObservationValue, String, usize)>,
+    ) {
+        for (obs_idx, obs) in field.observations.iter().enumerate() {
+            if obs.status == ObservationStatus::Confirmed {
+                out.push((
+                    path.to_string(),
+                    fam.to_string(),
+                    obs.value.clone(),
+                    obs.source.session_ref.clone(),
+                    obs_idx,
+                ));
+            }
+        }
+    }
+
+    fn push_slice(
+        prefix: &str,
+        fields: &[ObservationField],
+        out: &mut Vec<(String, String, ObservationValue, String, usize)>,
+    ) {
+        for (idx, f) in fields.iter().enumerate() {
+            push_field(&format!("{prefix}[{idx}]"), prefix, f, out);
+        }
+    }
+
+    push_slice(
+        "identity.core",
+        &profile.identity.core,
+        &mut confirmed_items,
+    );
+    push_field(
+        "identity.reasoning.style",
+        "identity.reasoning.style",
+        &profile.identity.reasoning.style,
+        &mut confirmed_items,
+    );
+    push_field(
+        "identity.reasoning.pattern",
+        "identity.reasoning.pattern",
+        &profile.identity.reasoning.pattern,
+        &mut confirmed_items,
+    );
+    push_field(
+        "identity.reasoning.intake",
+        "identity.reasoning.intake",
+        &profile.identity.reasoning.intake,
+        &mut confirmed_items,
+    );
+    push_field(
+        "identity.reasoning.stance",
+        "identity.reasoning.stance",
+        &profile.identity.reasoning.stance,
+        &mut confirmed_items,
+    );
+    push_slice("domains", &profile.domains, &mut confirmed_items);
+    push_slice("values", &profile.values, &mut confirmed_items);
+    push_slice(
+        "signals.phrases",
+        &profile.signals.phrases,
+        &mut confirmed_items,
+    );
+    push_slice(
+        "signals.avoidances",
+        &profile.signals.avoidances,
+        &mut confirmed_items,
+    );
+    push_slice(
+        "signals.rhythms",
+        &profile.signals.rhythms,
+        &mut confirmed_items,
+    );
+    push_slice(
+        "signals.framings",
+        &profile.signals.framings,
+        &mut confirmed_items,
+    );
+    push_field(
+        "working.mode",
+        "working.mode",
+        &profile.working.mode,
+        &mut confirmed_items,
+    );
+    push_field(
+        "working.pace",
+        "working.pace",
+        &profile.working.pace,
+        &mut confirmed_items,
+    );
+    push_field(
+        "working.feedback",
+        "working.feedback",
+        &profile.working.feedback,
+        &mut confirmed_items,
+    );
+    push_field(
+        "working.pattern",
+        "working.pattern",
+        &profile.working.pattern,
+        &mut confirmed_items,
+    );
+    for (key, fields) in &profile.extra {
+        push_slice(&format!("extra.{key}"), fields, &mut confirmed_items);
+    }
+
+    // Normalize batch field paths: unknown paths land in extra.<path>
+    let normalized_batch: Vec<(String, &ObservationValue, &str)> = batch
+        .iter()
+        .map(|(f, v, s)| {
+            let fam = match f.as_str() {
+                "identity.core"
+                | "identity.reasoning.style"
+                | "identity.reasoning.pattern"
+                | "identity.reasoning.intake"
+                | "identity.reasoning.stance"
+                | "domains"
+                | "values"
+                | "signals.phrases"
+                | "signals.avoidances"
+                | "signals.rhythms"
+                | "signals.framings"
+                | "working.mode"
+                | "working.pace"
+                | "working.feedback"
+                | "working.pattern" => f.clone(),
+                other => {
+                    if other.starts_with("extra.") {
+                        field_family(other)
+                    } else {
+                        format!("extra.{other}")
+                    }
+                }
+            };
+            (fam, v, s.as_str())
+        })
+        .collect();
+
+    let mut reinforced_pairs: Vec<(String, usize)> = Vec::new();
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
+
+    for (c_path, c_fam, c_val, c_session, c_obs_idx) in &confirmed_items {
+        let matched = normalized_batch.iter().any(|(b_fam, b_val, b_session)| {
+            if b_fam != c_fam || *b_session == c_session {
+                return false;
+            }
+            if values_identical(c_val, b_val) {
+                return true;
+            }
+            if let (Some(h), ObservationValue::Text(a), ObservationValue::Text(b)) =
+                (hints, c_val, *b_val)
+            {
+                return h.are_equivalent(c_fam, a, b);
+            }
+            false
+        });
+        if matched && seen.insert((c_path.clone(), *c_obs_idx)) {
+            reinforced_pairs.push((c_path.clone(), *c_obs_idx));
+        }
+    }
+
+    result.new_count = normalized_batch
+        .iter()
+        .filter(|(b_fam, b_val, _)| {
+            !confirmed_items
+                .iter()
+                .any(|(_, c_fam, c_val, _, _)| c_fam == b_fam && values_identical(c_val, b_val))
+        })
+        .count() as u32;
+
+    let cal_opt = profile.meta.calibration.clone();
+    for (c_path, c_obs_idx) in &reinforced_pairs {
+        let fc = field_class_for_path(c_path);
+        let (hardening, max_w) = match config {
+            Some(cfg) => (cfg.hardening_multiplier, cfg.max_weight),
+            None => match cal_opt.as_ref() {
+                Some(cal) => (cal.hardening_for(fc), cal.max_weight_for(fc)),
+                None => {
+                    let def = ReinforcementConfig::default();
+                    (def.hardening_multiplier, def.max_weight)
+                }
+            },
+        };
+        if let Some(obs) = _get_obs_mut(profile, c_path, *c_obs_idx) {
+            obs.weight = (obs.weight * hardening).min(max_w);
+            obs.revision = obs.revision.saturating_add(1);
             result.reinforced += 1;
         }
     }
@@ -338,6 +677,16 @@ fn _get_obs_mut<'a>(
         "working.pace" => profile.working.pace.observations.get_mut(idx),
         "working.feedback" => profile.working.feedback.observations.get_mut(idx),
         "working.pattern" => profile.working.pattern.observations.get_mut(idx),
+        other if other.starts_with("extra.") => {
+            let key = other.strip_prefix("extra.")?;
+            let list_idx = list_idx?;
+            profile
+                .extra
+                .get_mut(key)?
+                .get_mut(list_idx)?
+                .observations
+                .get_mut(idx)
+        }
         _ => None,
     }
 }

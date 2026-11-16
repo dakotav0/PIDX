@@ -36,14 +36,20 @@ pub mod traits;
 // can write `use pidx::ProfileStore` instead of `use pidx::storage::ProfileStore`.
 
 pub use ingestion::{
-    confirm_all_proposed, ingest_and_reinforce, ingest_bridge_packet, reject_all_proposed,
-    resolve_field_mut, run_corroboration, run_decay_pass,
+    clear_queues, confirm_all_proposed, curate_proposed, flip_one_observation,
+    ingest_and_reinforce, ingest_and_update, ingest_bridge_packet, process_review_item,
+    reject_all_proposed, resolve_delta_conflict, resolve_field_mut, run_corroboration,
+    run_decay_pass, validate_bridge_timestamp, CurateAction, CurateFilter, CurateResult,
 };
-pub use models::calibration::{derive_and_store_calibration, derive_calibration, CalibrationSeed};
+pub use models::calibration::{
+    derive_and_store_calibration, derive_calibration, refresh_calibration, CalibrationSeed,
+};
 pub use models::compaction::{compact_profile, CompactReport};
 pub use models::pidx_type::PidxType;
 pub use models::profile::ProfileDocument;
-pub use models::reinforcement::{reinforce_after_ingest, ReinforcementConfig, ReinforcementResult};
+pub use models::reinforcement::{
+    reinforce_after_ingest, reinforce_from_batch, ReinforcementConfig, ReinforcementResult,
+};
 pub use output::{render_tier_output, Tier};
 pub use reads::{get_field_rows, list_observations, ObservationQuery, ObservationRow};
 pub use storage::ProfileStore;

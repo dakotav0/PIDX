@@ -29,8 +29,9 @@ use tracing::{info, warn};
 use pidx::models::profile::ProfileDocument;
 use pidx::output::Tier;
 use pidx::{
-    confirm_all_proposed, ingest_bridge_packet, reject_all_proposed, render_tier_output,
-    resolve_field_mut, run_corroboration, run_decay_pass, ProfileStore,
+    clear_queues, curate_proposed, flip_one_observation, ingest_and_update, process_review_item,
+    render_tier_output, resolve_delta_conflict, resolve_field_mut, run_decay_pass,
+    validate_bridge_timestamp, CurateAction, CurateFilter, ProfileStore,
 };
 
 // ── Shared app state ─────────────────────────────────────────────────────────
@@ -217,12 +218,13 @@ pub async fn get_register(
         ("affect", &profile.comm.affect),
     ];
 
+    let cal = profile.meta.calibration.as_ref();
     let out: Vec<serde_json::Value> = metrics
         .into_iter()
         .map(|(name, metric)| {
             serde_json::json!({
                 "name": name,
-                "score": metric.score(None),
+                "score": metric.score_with_calibration(None, cal),
                 "evidence_count": metric.evidence.len(),
             })
         })
@@ -235,11 +237,14 @@ pub async fn get_register(
 /// List observations with filters — the review inbox read surface.
 /// Defaults to proposed when no status given.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn list_observations(
     user_id: String,
     status: Option<String>,
     path: Option<String>,
     term: Option<String>,
+    orientation: Option<String>,
+    session_ref: Option<String>,
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
@@ -269,6 +274,8 @@ pub async fn list_observations(
         status,
         path_prefix: path,
         term,
+        orientation,
+        session_ref,
         limit,
     };
     let rows = lib_list(&profile, &q);
@@ -375,6 +382,30 @@ pub async fn get_status(
         push_list!(profile.signals.rhythms, "signals.rhythms");
         push_list!(profile.signals.framings, "signals.framings");
 
+        for (key, fields) in &profile.extra {
+            for (i, f) in fields.iter().enumerate() {
+                if !f.has_live() {
+                    continue;
+                }
+                let c = f
+                    .observations
+                    .iter()
+                    .filter(|o| o.status == ObservationStatus::Confirmed)
+                    .count();
+                let p = f
+                    .observations
+                    .iter()
+                    .filter(|o| o.status == ObservationStatus::Proposed)
+                    .count();
+                let d = f
+                    .observations
+                    .iter()
+                    .filter(|o| o.status == ObservationStatus::Delta)
+                    .count();
+                summaries.push(serde_json::json!({ "path": format!("extra.{key}.{i}"), "confirmed": c, "proposed": p, "delta": d }));
+            }
+        }
+
         summaries
     };
 
@@ -406,19 +437,19 @@ pub async fn confirm_observation(
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
 
-    let obs = find_obs_mut(&mut profile, &field, index)?;
-    if obs.status != ObservationStatus::Proposed {
-        return Err(format!("observation is {:?}, not Proposed", obs.status));
-    }
-    let val = format!("{:?}", obs.value);
-    obs.status = ObservationStatus::Confirmed;
+    let (resolved_idx, val) = flip_one_observation(
+        &mut profile,
+        &field,
+        Some(index),
+        ObservationStatus::Confirmed,
+    )?;
 
     state.store.save(&mut profile).map_err(|e| e.to_string())?;
     invalidate(&state, &user_id).await;
-    info!(user_id, field, index, "confirmed");
+    info!(user_id, field, index = resolved_idx, "confirmed");
 
     Ok(
-        serde_json::json!({ "ok": true, "field": field, "index": index, "value": val, "new_status": "confirmed" }),
+        serde_json::json!({ "ok": true, "field": field, "index": resolved_idx, "value": val, "new_status": "confirmed" }),
     )
 }
 
@@ -437,17 +468,20 @@ pub async fn reject_observation(
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
 
-    let obs = find_obs_mut(&mut profile, &field, index)?;
-    if obs.status != ObservationStatus::Proposed {
-        return Err(format!("observation is {:?}, not Proposed", obs.status));
-    }
-    obs.status = ObservationStatus::Rejected;
+    let (resolved_idx, _) = flip_one_observation(
+        &mut profile,
+        &field,
+        Some(index),
+        ObservationStatus::Rejected,
+    )?;
 
     state.store.save(&mut profile).map_err(|e| e.to_string())?;
     invalidate(&state, &user_id).await;
-    warn!(user_id, field, index, "rejected");
+    warn!(user_id, field, index = resolved_idx, "rejected");
 
-    Ok(serde_json::json!({ "ok": true, "field": field, "index": index, "new_status": "rejected" }))
+    Ok(
+        serde_json::json!({ "ok": true, "field": field, "index": resolved_idx, "new_status": "rejected" }),
+    )
 }
 
 /// Ingest a bridge packet file into a profile.
@@ -463,6 +497,7 @@ pub async fn ingest_packet(
         .map_err(|e| format!("cannot read {packet_path}: {e}"))?;
     let packet: BridgePacket =
         serde_json::from_str(&raw).map_err(|e| format!("invalid bridge packet: {e}"))?;
+    validate_bridge_timestamp(&packet)?;
 
     let filename = std::path::Path::new(&packet_path)
         .file_name()
@@ -473,16 +508,23 @@ pub async fn ingest_packet(
         .store
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
-    let (proposed, deltas, extra_fields) = ingest_bridge_packet(&mut profile, &packet, filename);
-    run_corroboration(&mut profile);
+    let (proposed, deltas, extra_fields, reinforcement) =
+        ingest_and_update(&mut profile, &packet, filename, None);
     state.store.save(&mut profile).map_err(|e| e.to_string())?;
     invalidate(&state, &user_id).await;
 
-    info!(user_id, proposed, deltas, "ingest_packet");
+    info!(
+        user_id,
+        proposed,
+        deltas,
+        reinforced = reinforcement.reinforced,
+        "ingest_packet"
+    );
     Ok(serde_json::json!({
         "ok": true,
         "observations_proposed": proposed,
         "deltas_flagged": deltas,
+        "reinforced": reinforcement.reinforced,
         "extra_fields": extra_fields,
     }))
 }
@@ -495,50 +537,12 @@ pub async fn resolve_delta(
     keep: String,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    use pidx::models::observation::ObservationStatus;
-
     let mut profile = state
         .store
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
 
-    // Pull what we need before mutating — borrow-split pattern.
-    let (field_path, keep_session, reject_session) = {
-        let d = profile
-            .delta_queue
-            .iter()
-            .find(|d| d.id == delta_id && !d.resolved)
-            .ok_or_else(|| format!("no open delta with id '{delta_id}'"))?;
-        let (keep_obs, reject_obs) = if keep == "a" {
-            (&d.a, &d.b)
-        } else {
-            (&d.b, &d.a)
-        };
-        (
-            d.field.clone(),
-            keep_obs.source.session_ref.clone(),
-            reject_obs.source.session_ref.clone(),
-        )
-    };
-
-    for d in profile.delta_queue.iter_mut() {
-        if d.id == delta_id {
-            d.resolved = true;
-            break;
-        }
-    }
-
-    if let Some(field) = resolve_field_mut(&mut profile, &field_path) {
-        for obs in field.observations.iter_mut() {
-            if obs.status == ObservationStatus::Delta {
-                if obs.source.session_ref == keep_session {
-                    obs.status = ObservationStatus::Confirmed;
-                } else if obs.source.session_ref == reject_session {
-                    obs.status = ObservationStatus::Rejected;
-                }
-            }
-        }
-    }
+    let field_path = resolve_delta_conflict(&mut profile, &delta_id, &keep)?;
 
     state.store.save(&mut profile).map_err(|e| e.to_string())?;
     invalidate(&state, &user_id).await;
@@ -552,21 +556,31 @@ pub async fn resolve_delta(
 pub async fn confirm_all(
     user_id: String,
     field_prefix: String,
+    orientation: Option<String>,
+    session_ref: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let mut profile = state
         .store
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
-    let confirmed_fields = confirm_all_proposed(&mut profile, &field_prefix);
-    let count = confirmed_fields.len();
+    let res = curate_proposed(
+        &mut profile,
+        &CurateFilter {
+            path_prefix: &field_prefix,
+            orientation: orientation.as_deref(),
+            session_ref: session_ref.as_deref(),
+            min_confidence: None,
+        },
+        CurateAction::Confirm,
+    );
+    let count = res.observations_updated;
     if count > 0 {
-        profile.recompute_overall_confidence();
         state.store.save(&mut profile).map_err(|e| e.to_string())?;
         invalidate(&state, &user_id).await;
     }
     info!(user_id, field_prefix, count, "confirm_all");
-    Ok(serde_json::json!({ "ok": true, "confirmed_count": count, "fields": confirmed_fields }))
+    Ok(serde_json::json!({ "ok": true, "confirmed_count": count, "fields": res.fields }))
 }
 
 /// Reject all proposed observations whose path starts with a prefix.
@@ -574,20 +588,31 @@ pub async fn confirm_all(
 pub async fn reject_all(
     user_id: String,
     field_prefix: String,
+    orientation: Option<String>,
+    session_ref: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let mut profile = state
         .store
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
-    let rejected_fields = reject_all_proposed(&mut profile, &field_prefix);
-    let count = rejected_fields.len();
+    let res = curate_proposed(
+        &mut profile,
+        &CurateFilter {
+            path_prefix: &field_prefix,
+            orientation: orientation.as_deref(),
+            session_ref: session_ref.as_deref(),
+            min_confidence: None,
+        },
+        CurateAction::Reject,
+    );
+    let count = res.observations_updated;
     if count > 0 {
         state.store.save(&mut profile).map_err(|e| e.to_string())?;
         invalidate(&state, &user_id).await;
     }
     info!(user_id, field_prefix, count, "reject_all");
-    Ok(serde_json::json!({ "ok": true, "rejected_count": count, "fields": rejected_fields }))
+    Ok(serde_json::json!({ "ok": true, "rejected_count": count, "fields": res.fields }))
 }
 
 /// Clear specific pending queues or unconfirmed observations.
@@ -601,20 +626,7 @@ pub async fn clear(
         .store
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
-    let mut cleared_count = 0;
-
-    if target == "deltas" || target == "all" {
-        cleared_count += profile.delta_queue.len();
-        profile.delta_queue.clear();
-    }
-    if target == "reviews" || target == "all" {
-        cleared_count += profile.review_queue.len();
-        profile.review_queue.clear();
-    }
-    if target == "proposed" || target == "all" {
-        let matching = reject_all_proposed(&mut profile, "");
-        cleared_count += matching.len();
-    }
+    let cleared_count = clear_queues(&mut profile, &target)?;
 
     if cleared_count > 0 {
         state.store.save(&mut profile).map_err(|e| e.to_string())?;
@@ -668,14 +680,14 @@ pub async fn decay(
     threshold: Option<f64>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let threshold = threshold.unwrap_or(0.30);
     let mut profile = state
         .store
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
+    let prev_conf = profile.meta.overall_confidence;
+    let threshold = threshold.unwrap_or(profile.meta.cleanup_policy.threshold);
     let newly_flagged = run_decay_pass(&mut profile, threshold);
-    if newly_flagged > 0 {
-        profile.recompute_overall_confidence();
+    if newly_flagged > 0 || (profile.meta.overall_confidence - prev_conf).abs() > 1e-9 {
         state.store.save(&mut profile).map_err(|e| e.to_string())?;
         invalidate(&state, &user_id).await;
     }
@@ -700,29 +712,36 @@ pub async fn ingest_packet_content(
 
     let packet: BridgePacket =
         serde_json::from_str(&packet_json).map_err(|e| format!("invalid bridge packet: {e}"))?;
+    validate_bridge_timestamp(&packet)?;
 
     let mut profile = state
         .store
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
-    let (proposed, deltas, extra_fields) =
-        ingest_bridge_packet(&mut profile, &packet, "ui-authored");
-    run_corroboration(&mut profile);
+    let (proposed, deltas, extra_fields, reinforcement) =
+        ingest_and_update(&mut profile, &packet, "ui-authored", None);
     state.store.save(&mut profile).map_err(|e| e.to_string())?;
     invalidate(&state, &user_id).await;
 
-    info!(user_id, proposed, deltas, "ingest_packet_content");
+    info!(
+        user_id,
+        proposed,
+        deltas,
+        reinforced = reinforcement.reinforced,
+        "ingest_packet_content"
+    );
     Ok(serde_json::json!({
         "ok": true,
         "observations_proposed": proposed,
         "deltas_flagged": deltas,
+        "reinforced": reinforcement.reinforced,
         "extra_fields": extra_fields,
     }))
 }
 
 /// Resolve a decayed observation from the review queue.
 ///
-/// `action` is `"keep"` (leave the observation as-is, dismiss the review item)
+/// `action` is `"keep"` / `"solidify"` (mark decay-exempt + confirm)
 /// or `"discard"` (archive the observation and dismiss the review item).
 #[tauri::command]
 pub async fn resolve_review(
@@ -731,58 +750,16 @@ pub async fn resolve_review(
     action: String,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    use pidx::models::observation::ObservationStatus;
-
     let mut profile = state
         .store
         .load_or_create(&user_id)
         .map_err(|e| e.to_string())?;
 
-    let (field, obs_index) = {
-        let item = profile
-            .review_queue
-            .iter()
-            .find(|r| r.id == review_id && !r.resolved)
-            .ok_or_else(|| format!("no open review with id '{review_id}'"))?;
-        (item.field.clone(), item.observation_index)
-    };
-
-    for r in profile.review_queue.iter_mut() {
-        if r.id == review_id {
-            r.resolved = true;
-            break;
-        }
-    }
-
-    if action == "discard" {
-        if let Some(field_ref) = resolve_field_mut(&mut profile, &field) {
-            if let Some(obs) = field_ref.observations.get_mut(obs_index) {
-                obs.status = ObservationStatus::Archived;
-            }
-        }
-    }
+    let (field, _, _) = process_review_item(&mut profile, &review_id, &action)?;
 
     state.store.save(&mut profile).map_err(|e| e.to_string())?;
     invalidate(&state, &user_id).await;
     info!(user_id, review_id, action, "resolve_review");
 
     Ok(serde_json::json!({ "ok": true, "review_id": review_id, "action": action, "field": field }))
-}
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-/// Resolve a field path to a mutable observation reference.
-/// Mirrors `resolve_field_mut` in the CLI but returns a `Result<&mut Observation>`.
-fn find_obs_mut<'a>(
-    profile: &'a mut ProfileDocument,
-    path: &str,
-    index: usize,
-) -> Result<&'a mut pidx::models::observation::Observation, String> {
-    let field =
-        resolve_field_mut(profile, path).ok_or_else(|| format!("unknown field path '{path}'"))?;
-    let len = field.observations.len();
-    field
-        .observations
-        .get_mut(index)
-        .ok_or_else(|| format!("index {index} out of range (field has {len} observations)"))
 }

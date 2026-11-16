@@ -1,7 +1,8 @@
-use chrono::{NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::calibration::CalibrationSeed;
 use super::decay::FieldClass;
 
 // ── EvidenceType ──────────────────────────────────────────────────────────────
@@ -91,7 +92,8 @@ pub struct RegisterMetric {
 }
 
 impl RegisterMetric {
-    /// Compute the register score at a given point in time.
+    /// Compute the register score at a given point in time, optionally using
+    /// a `CalibrationSeed` for the register decay rate.
     ///
     /// Formula (mirrors Python exactly):
     ///   1. For each evidence item, compute a decay-adjusted weight:
@@ -102,13 +104,19 @@ impl RegisterMetric {
     ///      score = (raw + 1.0) × 5.0
     ///
     /// Returns 5.0 (neutral) when the evidence pool is empty or total weight is zero.
-    pub fn score(&self, as_of: Option<chrono::DateTime<Utc>>) -> f64 {
+    pub fn score_with_calibration(
+        &self,
+        as_of: Option<chrono::DateTime<Utc>>,
+        calibration: Option<&CalibrationSeed>,
+    ) -> f64 {
         if self.evidence.is_empty() {
             return 5.0;
         }
 
         let as_of = as_of.unwrap_or_else(Utc::now);
-        let lam = FieldClass::Register.lambda();
+        let lam = calibration
+            .map(|c| c.lambda_for(FieldClass::Register))
+            .unwrap_or_else(|| FieldClass::Register.lambda());
 
         let mut total_weight = 0.0_f64;
         let mut weighted_signal = 0.0_f64;
@@ -116,14 +124,16 @@ impl RegisterMetric {
         for e in &self.evidence {
             let decay = if e.decay_exempt {
                 1.0
+            } else if let Ok(dt) = DateTime::parse_from_rfc3339(&e.observed_at) {
+                let days = (as_of - dt.with_timezone(&Utc)).num_seconds() as f64 / 86400.0;
+                (-lam * days).exp()
+            } else if let Ok(t) =
+                NaiveDateTime::parse_from_str(&e.observed_at, "%Y-%m-%dT%H:%M:%S%.f")
+            {
+                let days = (as_of - t.and_utc()).num_seconds() as f64 / 86400.0;
+                (-lam * days).exp()
             } else {
-                match NaiveDateTime::parse_from_str(&e.observed_at, "%Y-%m-%dT%H:%M:%S%.f") {
-                    Ok(t) => {
-                        let days = (as_of - t.and_utc()).num_seconds() as f64 / 86400.0;
-                        (-lam * days).exp()
-                    }
-                    Err(_) => 1.0, // unparseable timestamp: treat as no decay
-                }
+                1.0 // unparseable timestamp: treat as no decay
             };
 
             let w = e.weight * decay;
@@ -140,13 +150,18 @@ impl RegisterMetric {
         (((raw + 1.0) * 5.0) * 100.0).round() / 100.0
     }
 
+    /// Compute the register score at a given point in time using default decay.
+    pub fn score(&self, as_of: Option<chrono::DateTime<Utc>>) -> f64 {
+        self.score_with_calibration(as_of, None)
+    }
+
     /// Human-readable label for the current score.
-    ///
-    /// Returns `&'static str` — a string literal baked into the binary.
-    /// This is idiomatic Rust for a fixed set of return values; no heap
-    /// allocation needed.
-    pub fn score_label(&self, as_of: Option<chrono::DateTime<Utc>>) -> &'static str {
-        let s = self.score(as_of);
+    pub fn score_label_with_calibration(
+        &self,
+        as_of: Option<chrono::DateTime<Utc>>,
+        calibration: Option<&CalibrationSeed>,
+    ) -> &'static str {
+        let s = self.score_with_calibration(as_of, calibration);
         if s >= 8.0 {
             "high"
         } else if s >= 6.0 {
@@ -158,5 +173,14 @@ impl RegisterMetric {
         } else {
             "low"
         }
+    }
+
+    /// Human-readable label for the current score using default decay.
+    ///
+    /// Returns `&'static str` — a string literal baked into the binary.
+    /// This is idiomatic Rust for a fixed set of return values; no heap
+    /// allocation needed.
+    pub fn score_label(&self, as_of: Option<chrono::DateTime<Utc>>) -> &'static str {
+        self.score_label_with_calibration(as_of, None)
     }
 }

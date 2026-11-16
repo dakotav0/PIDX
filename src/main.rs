@@ -13,8 +13,13 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use tracing::error;
 
-use crate::ingestion::resolve_field_mut;
+use crate::ingestion::{
+    clear_queues, curate_proposed, flip_one_observation, ingest_and_update, process_review_item,
+    resolve_delta_conflict, resolve_field_mut, validate_bridge_timestamp, CurateAction,
+    CurateFilter,
+};
 use models::bridge::BridgePacket;
+use models::calibration::CalibrationSeed;
 use models::compaction::compact_profile;
 use models::decay::FieldClass;
 use models::observation::{ObservationField, ObservationStatus, ObservationValue};
@@ -231,8 +236,8 @@ enum Command {
 
     /// List observations with filters — the read surface for the review loop.
     ///
-    /// Filters: --status (proposed|confirmed|rejected|delta|archived),
-    /// --path prefix, --term substring (case-insensitive), --limit.
+    /// Filters: --status (proposed|confirmed|rejected|delta|archived|all),
+    /// --path prefix, --term substring, --orientation, --session, --limit.
     List {
         user_id: String,
         #[arg(long)]
@@ -241,6 +246,10 @@ enum Command {
         path: Option<String>,
         #[arg(long)]
         term: Option<String>,
+        #[arg(long)]
+        orientation: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -255,19 +264,19 @@ enum Command {
     ///   identity.core.0    identity.reasoning.style
     ///   domains.0          values.0
     ///   signals.phrases.0  working.mode
+    /// When index is omitted, automatically confirms the first Proposed observation.
     Confirm {
         user_id: String,
         field: String,
-        #[arg(default_value_t = 0)]
-        index: usize,
+        index: Option<usize>,
     },
 
     /// Reject a proposed observation permanently
+    /// When index is omitted, automatically rejects the first Proposed observation.
     Reject {
         user_id: String,
         field: String,
-        #[arg(default_value_t = 0)]
-        index: usize,
+        index: Option<usize>,
     },
 
     /// Confirm all proposed observations whose path starts with a given prefix
@@ -281,6 +290,12 @@ enum Command {
         user_id: String,
         /// Dot-path prefix to match (e.g. "signals", "domains", "working")
         field: String,
+        /// Optional orientation substring filter (e.g. "claude")
+        #[arg(long)]
+        orientation: Option<String>,
+        /// Optional session_ref filter
+        #[arg(long)]
+        session: Option<String>,
     },
 
     /// Reject all proposed observations whose path starts with a given prefix
@@ -288,6 +303,12 @@ enum Command {
         user_id: String,
         /// Dot-path prefix to match (e.g. "signals", "domains", "working")
         field: String,
+        /// Optional orientation substring filter
+        #[arg(long)]
+        orientation: Option<String>,
+        /// Optional session_ref filter
+        #[arg(long)]
+        session: Option<String>,
     },
 
     /// Clear specific pending queues or unconfirmed observations from the profile
@@ -337,13 +358,16 @@ enum Command {
 
     /// Watch a directory for incoming .bridge.json files and auto-ingest them
     ///
-    /// Files are ingested as they appear, then moved to a .processed/ sub-directory.
+    /// Files are ingested as they appear, then moved to a processed/ sub-directory.
     /// Defaults to the platform mailbox dir (PIDX_MAILBOX_DIR to override).
     Watch {
         user_id: String,
         /// Directory to watch (default: platform mailbox dir)
         #[arg(long, short)]
         dir: Option<std::path::PathBuf>,
+        /// Optional orientation filter (only ingest packets whose orientation matches)
+        #[arg(long)]
+        orientation: Option<String>,
     },
 
     /// Manage the calibration seed (decay rates, hardening, thresholds)
@@ -528,9 +552,13 @@ fn val_str(v: &ObservationValue) -> String {
     }
 }
 
-/// Active text value for a field (the confirmed obs with highest confidence), or None.
-fn active_text(field: &ObservationField, fc: FieldClass) -> Option<String> {
-    field.active(fc, None).map(|v| match v {
+/// Active text value for a field (the confirmed obs with highest effective confidence), or None.
+fn active_text(
+    field: &ObservationField,
+    fc: FieldClass,
+    cal: Option<&CalibrationSeed>,
+) -> Option<String> {
+    field.active(fc, cal).map(|v| match v {
         ObservationValue::Text(s) => s.clone(),
         ObservationValue::Domain(d) => d.label.clone(),
         ObservationValue::Number(n) => n.to_string(),
@@ -696,13 +724,14 @@ fn build_show_json(profile: &mut ProfileDocument, tier: Tier) -> ShowJson {
 
     profile.recompute_overall_confidence();
     let now = Utc::now();
+    let cal = profile.meta.calibration.as_ref();
 
     // ── core (all tiers) ─────────────────────────────────────────────────
     let core: Vec<String> = profile
         .identity
         .core
         .iter()
-        .filter_map(|f| active_text(f, FieldClass::Identity))
+        .filter_map(|f| active_text(f, FieldClass::Identity, cal))
         .take(3)
         .collect();
 
@@ -730,8 +759,8 @@ fn build_show_json(profile: &mut ProfileDocument, tier: Tier) -> ShowJson {
                 None
             } else {
                 Some(RegisterScoreJson {
-                    score: metric.score(Some(now)),
-                    label: metric.score_label(Some(now)),
+                    score: metric.score_with_calibration(Some(now), cal),
+                    label: metric.score_label_with_calibration(Some(now), cal),
                 })
             };
             register.insert(name.to_string(), entry);
@@ -744,7 +773,10 @@ fn build_show_json(profile: &mut ProfileDocument, tier: Tier) -> ShowJson {
                 "feedback" => &profile.working.feedback,
                 _ => unreachable!(),
             };
-            working.insert(name.to_string(), active_text(field, FieldClass::Working));
+            working.insert(
+                name.to_string(),
+                active_text(field, FieldClass::Working, cal),
+            );
         }
     }
 
@@ -753,7 +785,7 @@ fn build_show_json(profile: &mut ProfileDocument, tier: Tier) -> ShowJson {
         domains = profile
             .domains
             .iter()
-            .filter_map(|f| f.active(FieldClass::Domain, None))
+            .filter_map(|f| f.active(FieldClass::Domain, cal))
             .map(|v| match v {
                 ObservationValue::Domain(d) => DomainJson {
                     label: d.label.clone(),
@@ -773,7 +805,7 @@ fn build_show_json(profile: &mut ProfileDocument, tier: Tier) -> ShowJson {
         values = profile
             .values
             .iter()
-            .filter_map(|f| active_text(f, FieldClass::Value))
+            .filter_map(|f| active_text(f, FieldClass::Value, cal))
             .collect();
 
         let r = &profile.identity.reasoning;
@@ -783,7 +815,10 @@ fn build_show_json(profile: &mut ProfileDocument, tier: Tier) -> ShowJson {
             ("intake", &r.intake),
             ("stance", &r.stance),
         ] {
-            reasoning.insert(name.to_string(), active_text(field, FieldClass::Identity));
+            reasoning.insert(
+                name.to_string(),
+                active_text(field, FieldClass::Identity, cal),
+            );
         }
 
         // ── full working (replaces micro subset) ─────────────────────────
@@ -796,7 +831,10 @@ fn build_show_json(profile: &mut ProfileDocument, tier: Tier) -> ShowJson {
                 "pattern" => &profile.working.pattern,
                 _ => unreachable!(),
             };
-            working.insert(name.to_string(), active_text(field, FieldClass::Working));
+            working.insert(
+                name.to_string(),
+                active_text(field, FieldClass::Working, cal),
+            );
         }
     }
 
@@ -811,7 +849,7 @@ fn build_show_json(profile: &mut ProfileDocument, tier: Tier) -> ShowJson {
         ] {
             let items: Vec<String> = fields
                 .iter()
-                .filter_map(|f| active_text(f, FieldClass::Signal))
+                .filter_map(|f| active_text(f, FieldClass::Signal, cal))
                 .collect();
             if !items.is_empty() {
                 signals.insert(cat.to_string(), items);
@@ -1049,40 +1087,15 @@ fn cmd_status(user_id: &str, format: Format) -> Result<()> {
 fn cmd_flip_status(
     user_id: &str,
     field: &str,
-    index: usize,
+    index: Option<usize>,
     new_status: ObservationStatus,
-    from_status: ObservationStatus,
     format: Format,
 ) -> Result<()> {
     let store = ProfileStore::new(ProfileStore::default_dir());
     let mut profile = store.load_or_create(user_id)?;
 
-    let preview = {
-        let obs_field = resolve_field_mut(&mut profile, field)
-            .ok_or_else(|| anyhow::anyhow!("unknown field path '{field}'"))?;
-
-        let len = obs_field.observations.len();
-        let obs = obs_field
-            .observations
-            .get_mut(index)
-            .ok_or_else(|| anyhow::anyhow!("index {index} out of range (field has {len} obs)"))?;
-
-        if obs.status != from_status {
-            anyhow::bail!(
-                "observation is '{:?}', not '{:?}' — can only {} observations in '{:?}' status",
-                obs.status,
-                from_status,
-                if new_status == ObservationStatus::Confirmed {
-                    "confirm"
-                } else {
-                    "reject"
-                },
-                from_status,
-            );
-        }
-        obs.status = new_status;
-        val_str(&obs.value)
-    };
+    let (resolved_idx, preview) = flip_one_observation(&mut profile, field, index, new_status)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     store.save(&mut profile)?;
 
@@ -1100,58 +1113,58 @@ fn cmd_flip_status(
                 ok: true,
                 error: None,
                 field: Some(field.to_string()),
-                index: Some(index),
+                index: Some(resolved_idx),
                 value: Some(preview_s),
                 new_status: Some(verb.to_string()),
                 observations_proposed: None,
-                overall_confidence: None,
+                overall_confidence: Some(profile.meta.overall_confidence),
                 extra_fields: None,
             })?
         );
     } else {
-        eprintln!("{verb} {field}[{index}]: \"{preview_s}\"");
+        eprintln!("{verb} {field}[{resolved_idx}]: \"{preview_s}\"");
     }
     Ok(())
 }
 
-fn cmd_confirm(user_id: &str, field: &str, index: usize, format: Format) -> Result<()> {
-    cmd_flip_status(
-        user_id,
-        field,
-        index,
-        ObservationStatus::Confirmed,
-        ObservationStatus::Proposed,
-        format,
-    )
+fn cmd_confirm(user_id: &str, field: &str, index: Option<usize>, format: Format) -> Result<()> {
+    cmd_flip_status(user_id, field, index, ObservationStatus::Confirmed, format)
 }
 
-fn cmd_reject(user_id: &str, field: &str, index: usize, format: Format) -> Result<()> {
-    cmd_flip_status(
-        user_id,
-        field,
-        index,
-        ObservationStatus::Rejected,
-        ObservationStatus::Proposed,
-        format,
-    )
+fn cmd_reject(user_id: &str, field: &str, index: Option<usize>, format: Format) -> Result<()> {
+    cmd_flip_status(user_id, field, index, ObservationStatus::Rejected, format)
 }
 
-fn cmd_confirm_all(user_id: &str, field_prefix: &str, format: Format) -> Result<()> {
+fn cmd_confirm_all(
+    user_id: &str,
+    field_prefix: &str,
+    orientation: Option<&str>,
+    session: Option<&str>,
+    format: Format,
+) -> Result<()> {
     let store = ProfileStore::new(ProfileStore::default_dir());
     let mut profile = store.load_or_create(user_id)?;
 
-    let confirmed_fields = ingestion::confirm_all_proposed(&mut profile, field_prefix);
-    let confirmed: usize = confirmed_fields.len();
+    let res = curate_proposed(
+        &mut profile,
+        &CurateFilter {
+            path_prefix: field_prefix,
+            orientation,
+            session_ref: session,
+            min_confidence: None,
+        },
+        CurateAction::Confirm,
+    );
+    let confirmed = res.observations_updated;
 
     if confirmed > 0 {
-        profile.recompute_overall_confidence();
         store.save(&mut profile)?;
     }
 
     let result = ConfirmAllResult {
         ok: true,
         confirmed_count: confirmed,
-        fields: confirmed_fields,
+        fields: res.fields,
         error: None,
     };
 
@@ -1160,7 +1173,10 @@ fn cmd_confirm_all(user_id: &str, field_prefix: &str, format: Format) -> Result<
     } else if confirmed == 0 {
         eprintln!("No proposed observations found under '{field_prefix}'.");
     } else {
-        eprintln!("Confirmed {confirmed} observation(s) across {confirmed} field(s).");
+        eprintln!(
+            "Confirmed {confirmed} observation(s) across {} field(s).",
+            result.fields.len()
+        );
         for f in &result.fields {
             eprintln!("  {f}");
         }
@@ -1168,12 +1184,27 @@ fn cmd_confirm_all(user_id: &str, field_prefix: &str, format: Format) -> Result<
     Ok(())
 }
 
-fn cmd_reject_all(user_id: &str, field_prefix: &str, format: Format) -> Result<()> {
+fn cmd_reject_all(
+    user_id: &str,
+    field_prefix: &str,
+    orientation: Option<&str>,
+    session: Option<&str>,
+    format: Format,
+) -> Result<()> {
     let store = ProfileStore::new(ProfileStore::default_dir());
     let mut profile = store.load_or_create(user_id)?;
 
-    let rejected_fields = ingestion::reject_all_proposed(&mut profile, field_prefix);
-    let rejected: usize = rejected_fields.len();
+    let res = curate_proposed(
+        &mut profile,
+        &CurateFilter {
+            path_prefix: field_prefix,
+            orientation,
+            session_ref: session,
+            min_confidence: None,
+        },
+        CurateAction::Reject,
+    );
+    let rejected = res.observations_updated;
 
     if rejected > 0 {
         store.save(&mut profile)?;
@@ -1182,7 +1213,7 @@ fn cmd_reject_all(user_id: &str, field_prefix: &str, format: Format) -> Result<(
     let result = ConfirmAllResult {
         ok: true,
         confirmed_count: rejected,
-        fields: rejected_fields,
+        fields: res.fields,
         error: None,
     };
 
@@ -1191,7 +1222,10 @@ fn cmd_reject_all(user_id: &str, field_prefix: &str, format: Format) -> Result<(
     } else if rejected == 0 {
         eprintln!("No proposed observations found under '{field_prefix}'.");
     } else {
-        eprintln!("Rejected {rejected} observation(s) across {rejected} field(s).");
+        eprintln!(
+            "Rejected {rejected} observation(s) across {} field(s).",
+            result.fields.len()
+        );
         for f in &result.fields {
             eprintln!("  {f}");
         }
@@ -1223,15 +1257,13 @@ fn cmd_compact(user_id: &str, format: Format) -> Result<()> {
 fn cmd_list(
     user_id: &str,
     status: Option<&str>,
-    path: Option<&str>,
-    term: Option<&str>,
-    limit: Option<usize>,
+    mut q: ObservationQuery,
     format: Format,
 ) -> Result<()> {
     let store = ProfileStore::new(ProfileStore::default_dir());
     let profile = store.load_or_create(user_id)?;
 
-    let status = match status.map(|s| s.to_ascii_lowercase()).as_deref() {
+    q.status = match status.map(|s| s.to_ascii_lowercase()).as_deref() {
         None | Some("") => Some(ObservationStatus::Proposed), // default: the review loop's missing read side
         Some("all") => None,
         Some("proposed") => Some(ObservationStatus::Proposed),
@@ -1244,13 +1276,6 @@ fn cmd_list(
             other
         ),
     };
-
-    let q = ObservationQuery {
-        status,
-        path_prefix: path.map(str::to_string),
-        term: term.map(str::to_string),
-        limit,
-    };
     let rows = list_observations(&profile, &q);
 
     if format.is_machine() {
@@ -1258,10 +1283,12 @@ fn cmd_list(
     } else {
         for r in &rows {
             println!(
-                "{:<36} {:<10} {:>5.2}  {}",
+                "{:<34} [{}] {:<10} eff:{:>4.2} w:{:>4.2}  {}",
                 r.path,
+                r.obs_index,
                 status_str(r.status),
-                r.confidence,
+                r.effective_confidence,
+                r.weight,
                 r.value
             );
         }
@@ -1297,20 +1324,7 @@ fn cmd_clear(user_id: &str, target: &str, format: Format) -> Result<()> {
     let store = ProfileStore::new(ProfileStore::default_dir());
     let mut profile = store.load_or_create(user_id)?;
 
-    let mut cleared_count = 0;
-
-    if target == "deltas" || target == "all" {
-        cleared_count += profile.delta_queue.len();
-        profile.delta_queue.clear();
-    }
-    if target == "reviews" || target == "all" {
-        cleared_count += profile.review_queue.len();
-        profile.review_queue.clear();
-    }
-    if target == "proposed" || target == "all" {
-        let matching = ingestion::reject_all_proposed(&mut profile, "");
-        cleared_count += matching.len();
-    }
+    let cleared_count = clear_queues(&mut profile, target).map_err(|e| anyhow!("{e}"))?;
 
     if cleared_count > 0 {
         store.save(&mut profile)?;
@@ -1393,42 +1407,8 @@ fn cmd_delta_resolve(user_id: &str, delta_id: &str, keep: &str, format: Format) 
     let store = ProfileStore::new(ProfileStore::default_dir());
     let mut profile = store.load_or_create(user_id)?;
 
-    let (field_path, keep_obs, reject_obs) = {
-        let d = profile
-            .delta_queue
-            .iter()
-            .find(|d| d.id == delta_id && !d.resolved)
-            .ok_or_else(|| anyhow::anyhow!("no open delta with id '{delta_id}'"))?;
-        let (keep_obs, reject_obs) = if keep == "a" {
-            (&d.a, &d.b)
-        } else {
-            (&d.b, &d.a)
-        };
-        (d.field.clone(), keep_obs.clone(), reject_obs.clone())
-    };
-
-    for d in profile.delta_queue.iter_mut() {
-        if d.id == delta_id {
-            d.resolved = true;
-            break;
-        }
-    }
-
-    if let Some(field) = resolve_field_mut(&mut profile, &field_path) {
-        for obs in field.observations.iter_mut() {
-            // Match by provenance (value + session), not by status: since
-            // 2026-08-07 the confirmed side of a delta is no longer downgraded
-            // to Delta, so a status filter would miss it.
-            if obs.value == keep_obs.value && obs.source.session_ref == keep_obs.source.session_ref
-            {
-                obs.status = ObservationStatus::Confirmed;
-            } else if obs.value == reject_obs.value
-                && obs.source.session_ref == reject_obs.source.session_ref
-            {
-                obs.status = ObservationStatus::Rejected;
-            }
-        }
-    }
+    let field_path =
+        resolve_delta_conflict(&mut profile, delta_id, keep).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     store.save(&mut profile)?;
 
@@ -1459,23 +1439,16 @@ fn cmd_ingest(user_id: &str, packet_path: &std::path::Path, format: Format) -> R
     let packet: BridgePacket =
         serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("invalid bridge packet: {e}"))?;
 
-    // Timestamp validation — v0.2 packets carry it in the nested `source` object.
-    let ts = packet.effective_timestamp();
-    if chrono::DateTime::parse_from_rfc3339(ts).is_err()
-        && chrono::DateTime::parse_from_rfc2822(ts).is_err()
-    {
-        anyhow::bail!("invalid bridge packet: invalid timestamp '{ts}'");
-    }
+    validate_bridge_timestamp(&packet).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let _n_obs = packet.observations.len();
-    let session = packet.session_ref.clone();
+    let session = packet.effective_session_ref().to_string();
     let filename = packet_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("unknown.bridge.json");
 
-    let (proposed, _deltas, extra_keys) =
-        ingestion::ingest_bridge_packet(&mut profile, &packet, filename);
+    let (proposed, _deltas, extra_keys, reinforcement) =
+        ingest_and_update(&mut profile, &packet, filename, None);
     store.save(&mut profile)?;
 
     if format.is_machine() {
@@ -1498,7 +1471,10 @@ fn cmd_ingest(user_id: &str, packet_path: &std::path::Path, format: Format) -> R
             })?
         );
     } else {
-        eprintln!("Ingested {proposed} observations from session '{session}' into '{user_id}'.");
+        eprintln!(
+            "Ingested {proposed} observations (reinforced: {}) from session '{session}' into '{user_id}'.",
+            reinforcement.reinforced
+        );
         if !extra_keys.is_empty() {
             eprintln!(
                 "  note: {} observation(s) routed to extra bucket: {}",
@@ -1614,32 +1590,9 @@ fn cmd_review_process(user_id: &str, review_id: &str, action: &str, format: Form
     let store = ProfileStore::new(ProfileStore::default_dir());
     let mut profile = store.load_or_create(user_id)?;
 
-    let (field_path, obs_idx) = {
-        let r = profile
-            .review_queue
-            .iter_mut()
-            .find(|r| r.id == review_id && !r.resolved)
-            .ok_or_else(|| anyhow::anyhow!("no pending review item with id '{review_id}'"))?;
-        r.resolved = true;
-        (r.field.clone(), r.observation_index)
-    };
-
-    let preview = if let Some(field) = resolve_field_mut(&mut profile, &field_path) {
-        if let Some(obs) = field.observations.get_mut(obs_idx) {
-            if action == "solidify" {
-                obs.decay_exempt = true;
-                obs.weight = 1.0;
-                obs.status = ObservationStatus::Confirmed;
-            } else if action == "discard" {
-                obs.status = ObservationStatus::Archived;
-            }
-            Some(val_str(&obs.value))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let (field_path, obs_idx, val) =
+        process_review_item(&mut profile, review_id, action).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let preview = val.as_ref().map(val_str);
 
     store.save(&mut profile)?;
 
@@ -1670,24 +1623,27 @@ fn cmd_diff(user_a: &str, user_b: &str, format: Format) -> Result<()> {
     pa.recompute_overall_confidence();
     pb.recompute_overall_confidence();
 
+    let cal_a = pa.meta.calibration.as_ref();
+    let cal_b = pb.meta.calibration.as_ref();
+
     let mut diffs: Vec<serde_json::Value> = Vec::new();
 
     let core_a: Vec<String> = pa
         .identity
         .core
         .iter()
-        .filter_map(|f| active_text(f, FieldClass::Identity))
+        .filter_map(|f| active_text(f, FieldClass::Identity, cal_a))
         .collect();
     let core_b: Vec<String> = pb
         .identity
         .core
         .iter()
-        .filter_map(|f| active_text(f, FieldClass::Identity))
+        .filter_map(|f| active_text(f, FieldClass::Identity, cal_b))
         .collect();
     diffs.push(serde_json::json!({ "field": "identity.core", "a": core_a, "b": core_b }));
 
-    let mode_a = active_text(&pa.working.mode, FieldClass::Working);
-    let mode_b = active_text(&pb.working.mode, FieldClass::Working);
+    let mode_a = active_text(&pa.working.mode, FieldClass::Working, cal_a);
+    let mode_b = active_text(&pb.working.mode, FieldClass::Working, cal_b);
     if mode_a != mode_b {
         diffs.push(serde_json::json!({ "field": "working.mode", "a": mode_a, "b": mode_b }));
     }
@@ -1695,12 +1651,12 @@ fn cmd_diff(user_a: &str, user_b: &str, format: Format) -> Result<()> {
     let val_a: Vec<String> = pa
         .values
         .iter()
-        .filter_map(|f| active_text(f, FieldClass::Value))
+        .filter_map(|f| active_text(f, FieldClass::Value, cal_a))
         .collect();
     let val_b: Vec<String> = pb
         .values
         .iter()
-        .filter_map(|f| active_text(f, FieldClass::Value))
+        .filter_map(|f| active_text(f, FieldClass::Value, cal_b))
         .collect();
     diffs.push(serde_json::json!({ "field": "values", "a": val_a, "b": val_b }));
 
@@ -1724,8 +1680,8 @@ fn cmd_diff(user_a: &str, user_b: &str, format: Format) -> Result<()> {
         let has_a = !a_metric.evidence.is_empty();
         let has_b = !b_metric.evidence.is_empty();
 
-        let score_a = a_metric.score(Some(now));
-        let score_b = b_metric.score(Some(now));
+        let score_a = a_metric.score_with_calibration(Some(now), cal_a);
+        let score_b = b_metric.score_with_calibration(Some(now), cal_b);
 
         let math_a = if has_a { score_a } else { 5.0 };
         let math_b = if has_b { score_b } else { 5.0 };
@@ -1793,12 +1749,12 @@ fn cmd_diff(user_a: &str, user_b: &str, format: Format) -> Result<()> {
 
     // Complementarity Index calculations
     let abs_a = if !pa.comm.abstraction.evidence.is_empty() {
-        pa.comm.abstraction.score(Some(now))
+        pa.comm.abstraction.score_with_calibration(Some(now), cal_a)
     } else {
         5.0
     };
     let abs_b = if !pb.comm.abstraction.evidence.is_empty() {
-        pb.comm.abstraction.score(Some(now))
+        pb.comm.abstraction.score_with_calibration(Some(now), cal_b)
     } else {
         5.0
     };
@@ -1810,12 +1766,12 @@ fn cmd_diff(user_a: &str, user_b: &str, format: Format) -> Result<()> {
     };
 
     let aff_a = if !pa.comm.affect.evidence.is_empty() {
-        pa.comm.affect.score(Some(now))
+        pa.comm.affect.score_with_calibration(Some(now), cal_a)
     } else {
         5.0
     };
     let aff_b = if !pb.comm.affect.evidence.is_empty() {
-        pb.comm.affect.score(Some(now))
+        pb.comm.affect.score_with_calibration(Some(now), cal_b)
     } else {
         5.0
     };
@@ -1827,12 +1783,12 @@ fn cmd_diff(user_a: &str, user_b: &str, format: Format) -> Result<()> {
     };
 
     let dir_a = if !pa.comm.directness.evidence.is_empty() {
-        pa.comm.directness.score(Some(now))
+        pa.comm.directness.score_with_calibration(Some(now), cal_a)
     } else {
         5.0
     };
     let dir_b = if !pb.comm.directness.evidence.is_empty() {
-        pb.comm.directness.score(Some(now))
+        pb.comm.directness.score_with_calibration(Some(now), cal_b)
     } else {
         5.0
     };
@@ -1955,8 +1911,8 @@ fn cmd_diff(user_a: &str, user_b: &str, format: Format) -> Result<()> {
         let has_a = !a_metric.evidence.is_empty();
         let has_b = !b_metric.evidence.is_empty();
 
-        let score_a = a_metric.score(Some(now));
-        let score_b = b_metric.score(Some(now));
+        let score_a = a_metric.score_with_calibration(Some(now), cal_a);
+        let score_b = b_metric.score_with_calibration(Some(now), cal_b);
 
         let label_a = if has_a {
             format!("{:.1}", score_a)
@@ -1986,7 +1942,7 @@ fn cmd_diff(user_a: &str, user_b: &str, format: Format) -> Result<()> {
             label_a,
             bar_a,
             if has_a {
-                a_metric.score_label(Some(now))
+                a_metric.score_label_with_calibration(Some(now), cal_a)
             } else {
                 "default"
             }
@@ -2089,11 +2045,11 @@ fn cmd_list_users(format: Format) -> Result<()> {
 fn cmd_decay(user_id: &str, threshold: f64, format: Format) -> Result<()> {
     let store = ProfileStore::new(ProfileStore::default_dir());
     let mut profile = store.load_or_create(user_id)?;
+    let prev_conf = profile.meta.overall_confidence;
 
     let newly_flagged = ingestion::run_decay_pass(&mut profile, threshold);
 
-    if newly_flagged > 0 {
-        profile.recompute_overall_confidence();
+    if newly_flagged > 0 || (profile.meta.overall_confidence - prev_conf).abs() > 1e-9 {
         store.save(&mut profile)?;
     }
 
@@ -2120,7 +2076,12 @@ fn cmd_decay(user_id: &str, threshold: f64, format: Format) -> Result<()> {
     Ok(())
 }
 
-fn cmd_watch(user_id: &str, dir: Option<std::path::PathBuf>, format: Format) -> Result<()> {
+fn cmd_watch(
+    user_id: &str,
+    dir: Option<std::path::PathBuf>,
+    orientation: Option<&str>,
+    format: Format,
+) -> Result<()> {
     use notify::event::ModifyKind;
     use notify::{EventKind, RecursiveMode, Watcher};
     use std::sync::mpsc;
@@ -2129,9 +2090,9 @@ fn cmd_watch(user_id: &str, dir: Option<std::path::PathBuf>, format: Format) -> 
     std::fs::create_dir_all(&mailbox)
         .with_context(|| format!("creating mailbox dir {}", mailbox.display()))?;
 
-    let processed_dir = mailbox.join(".processed");
+    let processed_dir = mailbox.join("processed");
     std::fs::create_dir_all(&processed_dir)
-        .with_context(|| format!("creating .processed dir {}", processed_dir.display()))?;
+        .with_context(|| format!("creating processed dir {}", processed_dir.display()))?;
 
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res| {
@@ -2139,6 +2100,7 @@ fn cmd_watch(user_id: &str, dir: Option<std::path::PathBuf>, format: Format) -> 
     })?;
     watcher.watch(&mailbox, RecursiveMode::NonRecursive)?;
 
+    let orient_filter = orientation.map(|s| s.trim().to_lowercase());
     eprintln!(
         "watching {}  →  {user_id}  (ctrl-c to stop)",
         mailbox.display()
@@ -2186,12 +2148,19 @@ fn cmd_watch(user_id: &str, dir: Option<std::path::PathBuf>, format: Format) -> 
             };
 
             // Timestamp validation — v0.2 packets carry it in the nested `source` object.
-            let ts = packet.effective_timestamp();
-            if chrono::DateTime::parse_from_rfc3339(ts).is_err()
-                && chrono::DateTime::parse_from_rfc2822(ts).is_err()
-            {
-                eprintln!("  skip {name}: invalid timestamp '{ts}'");
+            if let Err(e) = validate_bridge_timestamp(&packet) {
+                eprintln!("  skip {name}: {e}");
                 continue;
+            }
+
+            if let Some(ref req_orient) = orient_filter {
+                if !packet
+                    .effective_orientation()
+                    .to_lowercase()
+                    .contains(req_orient)
+                {
+                    continue;
+                }
             }
 
             // Route by the packet's target_profile when present; fall back to
@@ -2200,11 +2169,11 @@ fn cmd_watch(user_id: &str, dir: Option<std::path::PathBuf>, format: Format) -> 
 
             let store = ProfileStore::new(ProfileStore::default_dir());
             let mut profile = store.load_or_create(effective_user)?;
-            let (proposed, deltas, extra_keys) =
-                ingestion::ingest_bridge_packet(&mut profile, &packet, name);
+            let (proposed, deltas, extra_keys, _reinforcement) =
+                ingest_and_update(&mut profile, &packet, name, None);
             store.save(&mut profile)?;
 
-            // Move to .processed/ — if rename fails (e.g. cross-device), delete instead.
+            // Move to processed/ — if rename fails (e.g. cross-device), delete instead.
             let dest = processed_dir.join(name);
             if std::fs::rename(path, &dest).is_err() {
                 let _ = std::fs::remove_file(path);
@@ -2352,7 +2321,7 @@ fn cmd_tie(sub: TieCmd) -> Result<()> {
 
 use crate::models::calibration::{
     calibrate_domain, derive_and_store_calibration, get_or_create_calibration, reset_domain,
-    save_calibration, CalibrationSeed,
+    save_calibration,
 };
 
 fn load_global_or_profile(
@@ -2384,6 +2353,8 @@ fn store_calibration(
     match profile {
         Some(p) => {
             p.meta.calibration = Some(seed);
+            p.meta.bump_version();
+            p.recompute_overall_confidence();
             store.save(p)?;
         }
         None => {
@@ -2508,13 +2479,20 @@ fn main() {
             status,
             path,
             term,
+            orientation,
+            session,
             limit,
         } => cmd_list(
             &user_id,
             status.as_deref(),
-            path.as_deref(),
-            term.as_deref(),
-            limit,
+            ObservationQuery {
+                status: None,
+                path_prefix: path,
+                term,
+                orientation,
+                session_ref: session,
+                limit,
+            },
             fmt,
         ),
         Command::Get { user_id, path } => cmd_get(&user_id, &path, fmt),
@@ -2528,8 +2506,30 @@ fn main() {
             field,
             index,
         } => cmd_reject(&user_id, &field, index, fmt),
-        Command::ConfirmAll { user_id, field } => cmd_confirm_all(&user_id, &field, fmt),
-        Command::RejectAll { user_id, field } => cmd_reject_all(&user_id, &field, fmt),
+        Command::ConfirmAll {
+            user_id,
+            field,
+            orientation,
+            session,
+        } => cmd_confirm_all(
+            &user_id,
+            &field,
+            orientation.as_deref(),
+            session.as_deref(),
+            fmt,
+        ),
+        Command::RejectAll {
+            user_id,
+            field,
+            orientation,
+            session,
+        } => cmd_reject_all(
+            &user_id,
+            &field,
+            orientation.as_deref(),
+            session.as_deref(),
+            fmt,
+        ),
         Command::Clear { user_id, target } => cmd_clear(&user_id, &target, fmt),
         Command::Delta(DeltaCmd::List { user_id }) => cmd_delta_list(&user_id, fmt),
         Command::Delta(DeltaCmd::Resolve { user_id, id, keep }) => {
@@ -2551,7 +2551,11 @@ fn main() {
         Command::Ingest { user_id, packet } => cmd_ingest(&user_id, &packet, fmt),
         Command::ListUsers => cmd_list_users(fmt),
         Command::Decay { user_id, threshold } => cmd_decay(&user_id, threshold, fmt),
-        Command::Watch { user_id, dir } => cmd_watch(&user_id, dir, fmt),
+        Command::Watch {
+            user_id,
+            dir,
+            orientation,
+        } => cmd_watch(&user_id, dir, orientation.as_deref(), fmt),
         Command::Calibrate(sub) => cmd_calibrate(&sub),
         Command::Export { user_id, output } => cmd_export(&user_id, output),
         Command::Tie(sub) => cmd_tie(sub),

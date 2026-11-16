@@ -201,6 +201,12 @@ pub struct BridgeLogEntry {
     pub observations_proposed: u32,
     #[serde(default)]
     pub deltas_flagged: u32,
+    /// Advisory `deltas_flagged.revise` hints recorded from the packet (not auto-applied).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flagged_revisions: Vec<String>,
+    /// Advisory `deltas_flagged.deprecate` hints recorded from the packet (not auto-applied).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flagged_deprecations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -371,74 +377,74 @@ impl ProfileDocument {
         let mut scores: Vec<f64> = Vec::new();
         let cal = self.meta.calibration.as_ref();
 
-        // Collect confirmed observation confidences from a slice of fields.
-        for field in &self.identity.core {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Identity, cal, Some(now)));
+        fn push_slice(
+            scores: &mut Vec<f64>,
+            fields: &[ObservationField],
+            fc: FieldClass,
+            cal: Option<&CalibrationSeed>,
+            now: DateTime<Utc>,
+        ) {
+            for field in fields {
+                for obs in &field.observations {
+                    if obs.status == ObservationStatus::Confirmed {
+                        scores.push(obs.effective_confidence(fc, cal, Some(now)));
+                    }
                 }
             }
         }
 
+        push_slice(
+            &mut scores,
+            &self.identity.core,
+            FieldClass::Identity,
+            cal,
+            now,
+        );
         for field in [
             &self.identity.reasoning.style,
             &self.identity.reasoning.pattern,
             &self.identity.reasoning.intake,
+            &self.identity.reasoning.stance,
         ] {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Identity, cal, Some(now)));
-                }
-            }
+            push_slice(
+                &mut scores,
+                std::slice::from_ref(field),
+                FieldClass::Identity,
+                cal,
+                now,
+            );
         }
 
-        for field in &self.domains {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Domain, cal, Some(now)));
-                }
-            }
-        }
-
-        for field in &self.values {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Value, cal, Some(now)));
-                }
-            }
-        }
-
-        for field in &self.signals.phrases {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Signal, cal, Some(now)));
-                }
-            }
-        }
-
-        for field in &self.signals.avoidances {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Signal, cal, Some(now)));
-                }
-            }
-        }
-
-        for field in &self.signals.rhythms {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Signal, cal, Some(now)));
-                }
-            }
-        }
-
-        for field in &self.signals.framings {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Signal, cal, Some(now)));
-                }
-            }
-        }
+        push_slice(&mut scores, &self.domains, FieldClass::Domain, cal, now);
+        push_slice(&mut scores, &self.values, FieldClass::Value, cal, now);
+        push_slice(
+            &mut scores,
+            &self.signals.phrases,
+            FieldClass::Signal,
+            cal,
+            now,
+        );
+        push_slice(
+            &mut scores,
+            &self.signals.avoidances,
+            FieldClass::Signal,
+            cal,
+            now,
+        );
+        push_slice(
+            &mut scores,
+            &self.signals.rhythms,
+            FieldClass::Signal,
+            cal,
+            now,
+        );
+        push_slice(
+            &mut scores,
+            &self.signals.framings,
+            FieldClass::Signal,
+            cal,
+            now,
+        );
 
         for field in [
             &self.working.mode,
@@ -446,11 +452,13 @@ impl ProfileDocument {
             &self.working.feedback,
             &self.working.pattern,
         ] {
-            for obs in &field.observations {
-                if obs.status == ObservationStatus::Confirmed {
-                    scores.push(obs.effective_confidence(FieldClass::Working, cal, Some(now)));
-                }
-            }
+            push_slice(
+                &mut scores,
+                std::slice::from_ref(field),
+                FieldClass::Working,
+                cal,
+                now,
+            );
         }
 
         self.meta.overall_confidence = if scores.is_empty() {

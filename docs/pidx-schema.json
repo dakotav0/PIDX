@@ -93,6 +93,20 @@
         "filename": {
           "type": "string"
         },
+        "flagged_deprecations": {
+          "description": "Advisory `deltas_flagged.deprecate` hints recorded from the packet (not auto-applied).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "flagged_revisions": {
+          "description": "Advisory `deltas_flagged.revise` hints recorded from the packet (not auto-applied).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "ingested_at": {
           "default": "1970-01-01T00:00:00Z",
           "type": "string"
@@ -366,20 +380,16 @@
           ],
           "default": {
             "intake": {
-              "observations": [],
-              "proposal_count": 0
+              "observations": []
             },
             "pattern": {
-              "observations": [],
-              "proposal_count": 0
+              "observations": []
             },
             "stance": {
-              "observations": [],
-              "proposal_count": 0
+              "observations": []
             },
             "style": {
-              "observations": [],
-              "proposal_count": 0
+              "observations": []
             }
           }
         }
@@ -395,8 +405,7 @@
             }
           ],
           "default": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           }
         },
         "pattern": {
@@ -406,8 +415,7 @@
             }
           ],
           "default": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           }
         },
         "stance": {
@@ -417,8 +425,7 @@
             }
           ],
           "default": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           },
           "description": "Default epistemic/affective orientation toward uncertainty. Singleton — conflicting observations trigger delta detection. Examples: \"skeptical-by-default\", \"curious-first\", \"deferential until evidence\"."
         },
@@ -429,8 +436,7 @@
             }
           ],
           "default": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           }
         }
       },
@@ -869,8 +875,7 @@
             }
           ],
           "default": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           }
         },
         "mode": {
@@ -880,8 +885,7 @@
             }
           ],
           "default": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           }
         },
         "pace": {
@@ -891,8 +895,7 @@
             }
           ],
           "default": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           }
         },
         "pattern": {
@@ -902,8 +905,7 @@
             }
           ],
           "default": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           }
         }
       },
@@ -1001,20 +1003,16 @@
         "core": [],
         "reasoning": {
           "intake": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           },
           "pattern": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           },
           "stance": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           },
           "style": {
-            "observations": [],
-            "proposal_count": 0
+            "observations": []
           }
         }
       }
@@ -1057,20 +1055,16 @@
       ],
       "default": {
         "feedback": {
-          "observations": [],
-          "proposal_count": 0
+          "observations": []
         },
         "mode": {
-          "observations": [],
-          "proposal_count": 0
+          "observations": []
         },
         "pace": {
-          "observations": [],
-          "proposal_count": 0
+          "observations": []
         },
         "pattern": {
-          "observations": [],
-          "proposal_count": 0
+          "observations": []
         }
       }
     }

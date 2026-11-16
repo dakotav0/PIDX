@@ -15,6 +15,7 @@ use std::fmt;
 use chrono::Utc;
 
 use crate::models::{
+    calibration::CalibrationSeed,
     decay::FieldClass,
     evidence::RegisterMetric,
     observation::{ObservationField, ObservationStatus, ObservationValue},
@@ -68,8 +69,12 @@ impl std::str::FromStr for Tier {
 /// For Text values, this is just the string. For Domain values (which carry a
 /// label + weight), this returns the label alone — the domain section has its
 /// own formatter that also shows the weight percentage.
-fn active_text(field: &ObservationField, fc: FieldClass) -> Option<String> {
-    field.active(fc, None).map(|v| match v {
+fn active_text(
+    field: &ObservationField,
+    fc: FieldClass,
+    cal: Option<&CalibrationSeed>,
+) -> Option<String> {
+    field.active(fc, cal).map(|v| match v {
         ObservationValue::Text(s) => s.clone(),
         ObservationValue::Domain(d) => d.label.clone(),
         ObservationValue::Number(n) => n.to_string(),
@@ -88,9 +93,10 @@ fn value_display(v: &ObservationValue) -> String {
 // ── Section builders ──────────────────────────────────────────────────────────
 
 fn section_core(profile: &ProfileDocument, top_n: usize) -> Option<String> {
+    let cal = profile.meta.calibration.as_ref();
     let mut lines: Vec<String> = Vec::new();
     for field in &profile.identity.core {
-        if let Some(text) = active_text(field, FieldClass::Identity) {
+        if let Some(text) = active_text(field, FieldClass::Identity, cal) {
             lines.push(format!("- {text}"));
         }
         if lines.len() >= top_n {
@@ -162,6 +168,7 @@ fn draw_markdown_register_bar(score: f64) -> String {
 fn section_register(profile: &ProfileDocument) -> Option<String> {
     let now = Utc::now();
     let reg = &profile.comm;
+    let cal = profile.meta.calibration.as_ref();
 
     // Array of (&name, &metric) — Rust's answer to Python's getattr() iteration.
     // Since Register has named fields (not a Vec), we enumerate them explicitly.
@@ -179,8 +186,8 @@ fn section_register(profile: &ProfileDocument) -> Option<String> {
         if metric.evidence.is_empty() {
             continue;
         }
-        let score = metric.score(Some(now));
-        let label = metric.score_label(Some(now));
+        let score = metric.score_with_calibration(Some(now), cal);
+        let label = metric.score_label_with_calibration(Some(now), cal);
         let bar = draw_markdown_register_bar(score);
         lines.push(format!("- {name}: {score:.1}/10 {bar} ({label})"));
     }
@@ -195,6 +202,7 @@ fn section_register(profile: &ProfileDocument) -> Option<String> {
 /// passing all four gives the Standard/Rich full view.
 fn section_working(profile: &ProfileDocument, fields: &[&str]) -> Option<String> {
     let w = &profile.working;
+    let cal = profile.meta.calibration.as_ref();
     let mut lines: Vec<String> = Vec::new();
     for &name in fields {
         // Match the string name to the actual struct field.
@@ -206,7 +214,7 @@ fn section_working(profile: &ProfileDocument, fields: &[&str]) -> Option<String>
             "pattern" => &w.pattern,
             _ => continue,
         };
-        if let Some(text) = active_text(field, FieldClass::Working) {
+        if let Some(text) = active_text(field, FieldClass::Working, cal) {
             lines.push(format!("- {name}: {text}"));
         }
     }
@@ -217,9 +225,10 @@ fn section_working(profile: &ProfileDocument, fields: &[&str]) -> Option<String>
 }
 
 fn section_domains(profile: &ProfileDocument) -> Option<String> {
+    let cal = profile.meta.calibration.as_ref();
     let mut entries: Vec<String> = Vec::new();
     for field in &profile.domains {
-        if let Some(v) = field.active(FieldClass::Domain, None) {
+        if let Some(v) = field.active(FieldClass::Domain, cal) {
             let line = match v {
                 // Domain entries carry a weight — show it as a percentage.
                 ObservationValue::Domain(d) => {
@@ -238,9 +247,10 @@ fn section_domains(profile: &ProfileDocument) -> Option<String> {
 }
 
 fn section_values(profile: &ProfileDocument) -> Option<String> {
+    let cal = profile.meta.calibration.as_ref();
     let mut items: Vec<String> = Vec::new();
     for field in &profile.values {
-        if let Some(text) = active_text(field, FieldClass::Value) {
+        if let Some(text) = active_text(field, FieldClass::Value, cal) {
             items.push(format!("- {text}"));
         }
     }
@@ -252,13 +262,15 @@ fn section_values(profile: &ProfileDocument) -> Option<String> {
 
 fn section_reasoning(profile: &ProfileDocument) -> Option<String> {
     let r = &profile.identity.reasoning;
+    let cal = profile.meta.calibration.as_ref();
     let mut lines: Vec<String> = Vec::new();
     for (name, field) in [
         ("style", &r.style),
         ("pattern", &r.pattern),
         ("intake", &r.intake),
+        ("stance", &r.stance),
     ] {
-        if let Some(text) = active_text(field, FieldClass::Identity) {
+        if let Some(text) = active_text(field, FieldClass::Identity, cal) {
             lines.push(format!("- {name}: {text}"));
         }
     }
@@ -270,6 +282,7 @@ fn section_reasoning(profile: &ProfileDocument) -> Option<String> {
 
 fn section_signals(profile: &ProfileDocument) -> Option<String> {
     let s = &profile.signals;
+    let cal = profile.meta.calibration.as_ref();
     let mut parts: Vec<String> = Vec::new();
 
     for (cat, fields) in [
@@ -280,7 +293,7 @@ fn section_signals(profile: &ProfileDocument) -> Option<String> {
     ] {
         let mut items: Vec<String> = Vec::new();
         for field in fields {
-            if let Some(text) = active_text(field, FieldClass::Signal) {
+            if let Some(text) = active_text(field, FieldClass::Signal, cal) {
                 items.push(format!("  - {text}"));
             }
         }
@@ -307,10 +320,11 @@ fn section_annotations(profile: &ProfileDocument) -> Option<String> {
 }
 
 fn section_extra(profile: &ProfileDocument) -> Option<String> {
+    let cal = profile.meta.calibration.as_ref();
     let mut lines: Vec<String> = Vec::new();
     for (key, fields) in &profile.extra {
         for field in fields {
-            if let Some(text) = active_text(field, FieldClass::Extra) {
+            if let Some(text) = active_text(field, FieldClass::Extra, cal) {
                 lines.push(format!("- {key}: {text}"));
             }
         }
@@ -463,12 +477,13 @@ pub fn compute_resonance(
 ) -> f64 {
     let now = Utc::now();
     let mut score = 1.0_f64;
+    let cal = profile.meta.calibration.as_ref();
 
     let align = |metric: &RegisterMetric, key: &str, weight: f64| -> f64 {
         if metric.evidence.is_empty() {
             return 0.0;
         }
-        let user_score = metric.score(Some(now));
+        let user_score = metric.score_with_calibration(Some(now), cal);
         let content_val = match content_metadata.get(key) {
             Some(&v) => v,
             None => return 0.0,
@@ -549,10 +564,11 @@ pub fn render_markdown_export(
         doc.push_str("\n---\n\n");
     }
 
+    let cal = profile.meta.calibration.as_ref();
     if !profile.identity.core.is_empty() {
         doc.push_str("## Identity Core\n\n");
         for (i, field) in profile.identity.core.iter().enumerate() {
-            if let Some(v) = field.active(FieldClass::Identity, None) {
+            if let Some(v) = field.active(FieldClass::Identity, cal) {
                 let max_w = field
                     .observations
                     .iter()
@@ -584,8 +600,8 @@ pub fn render_markdown_export(
         doc.push_str("## Register\n\n");
         for (name, metric) in &metrics {
             if !metric.evidence.is_empty() {
-                let score = metric.score(Some(now_utc));
-                let label = metric.score_label(Some(now_utc));
+                let score = metric.score_with_calibration(Some(now_utc), cal);
+                let label = metric.score_label_with_calibration(Some(now_utc), cal);
                 doc.push_str(&format!("- **{name}**: {score:.1}/10 — {label}\n"));
             }
         }
@@ -599,7 +615,7 @@ pub fn render_markdown_export(
         ("feedback", &wk.feedback),
         ("pattern", &wk.pattern),
     ] {
-        if let Some(v) = field.active(FieldClass::Working, None) {
+        if let Some(v) = field.active(FieldClass::Working, cal) {
             if name == "mode" {
                 doc.push_str("## Working Style\n\n");
             }
@@ -620,7 +636,7 @@ pub fn render_markdown_export(
     if !profile.domains.is_empty() {
         doc.push_str("## Domains\n\n");
         for field in &profile.domains {
-            if let Some(v) = field.active(FieldClass::Domain, None) {
+            if let Some(v) = field.active(FieldClass::Domain, cal) {
                 let max_w = field
                     .observations
                     .iter()
@@ -642,7 +658,7 @@ pub fn render_markdown_export(
     if !profile.values.is_empty() {
         doc.push_str("## Values\n\n");
         for field in &profile.values {
-            if let Some(v) = field.active(FieldClass::Value, None) {
+            if let Some(v) = field.active(FieldClass::Value, cal) {
                 doc.push_str(&format!("- {}\n", value_display(v)));
             }
         }
@@ -663,7 +679,7 @@ pub fn render_markdown_export(
         ] {
             let mut items: Vec<String> = Vec::new();
             for field in fields {
-                if let Some(v) = field.active(FieldClass::Signal, None) {
+                if let Some(v) = field.active(FieldClass::Signal, cal) {
                     let max_w = field
                         .observations
                         .iter()

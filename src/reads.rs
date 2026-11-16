@@ -6,9 +6,12 @@
 //! observations are structured, so the honest analog is prefix + substring
 //! filters, not semantic search (that's mRAG's lane).
 
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::models::calibration::CalibrationSeed;
+use crate::models::decay::FieldClass;
 use crate::models::observation::{ObservationField, ObservationStatus, ObservationValue};
 use crate::models::profile::ProfileDocument;
 
@@ -26,7 +29,12 @@ pub struct ObservationRow {
     pub status: ObservationStatus,
     /// Short provenance label (orientation).
     pub source: String,
+    /// Session identifier for provenance-scoped curation.
+    pub session_ref: String,
     pub confidence: f64,
+    pub weight: f64,
+    pub effective_confidence: f64,
+    pub proposal_count: u32,
     /// Observation timestamp (RFC3339).
     pub updated: String,
 }
@@ -40,6 +48,10 @@ pub struct ObservationQuery {
     pub path_prefix: Option<String>,
     /// Only rows whose value contains this substring (case-insensitive).
     pub term: Option<String>,
+    /// Only rows whose source orientation contains this substring (case-insensitive).
+    pub orientation: Option<String>,
+    /// Only rows with this exact session_ref.
+    pub session_ref: Option<String>,
     /// Cap on returned rows (applied after filtering).
     pub limit: Option<usize>,
 }
@@ -64,7 +76,15 @@ pub fn status_str(s: ObservationStatus) -> &'static str {
     }
 }
 
-fn push_rows(out: &mut Vec<ObservationRow>, field: &ObservationField, path: &str, index: usize) {
+fn push_rows(
+    out: &mut Vec<ObservationRow>,
+    field: &ObservationField,
+    path: &str,
+    index: usize,
+    fc: FieldClass,
+    cal: Option<&CalibrationSeed>,
+    now: DateTime<Utc>,
+) {
     for (obs_index, o) in field.observations.iter().enumerate() {
         out.push(ObservationRow {
             path: path.to_string(),
@@ -73,7 +93,11 @@ fn push_rows(out: &mut Vec<ObservationRow>, field: &ObservationField, path: &str
             value: value_text(&o.value),
             status: o.status,
             source: o.source.orientation.clone(),
+            session_ref: o.source.session_ref.clone(),
             confidence: o.confidence,
+            weight: o.weight,
+            effective_confidence: o.effective_confidence(fc, cal, Some(now)),
+            proposal_count: field.proposal_count,
             updated: o.source.timestamp.clone(),
         });
     }
@@ -84,50 +108,100 @@ fn push_rows(out: &mut Vec<ObservationRow>, field: &ObservationField, path: &str
 /// `signals.phrases.2`-style; extra-bucket keys to `extra.<key>.<slot>`.
 pub fn list_observations(profile: &ProfileDocument, q: &ObservationQuery) -> Vec<ObservationRow> {
     let mut rows = Vec::new();
+    let now = Utc::now();
+    let cal = profile.meta.calibration.as_ref();
 
     macro_rules! scalar {
-        ($f:expr, $path:expr) => {
-            push_rows(&mut rows, $f, $path, 0);
+        ($f:expr, $path:expr, $fc:expr) => {
+            push_rows(&mut rows, $f, $path, 0, $fc, cal, now);
         };
     }
     macro_rules! list {
-        ($list:expr, $prefix:expr) => {
+        ($list:expr, $prefix:expr, $fc:expr) => {
             for (i, f) in $list.iter().enumerate() {
-                push_rows(&mut rows, f, &format!("{}.{}", $prefix, i), i);
+                push_rows(
+                    &mut rows,
+                    f,
+                    &format!("{}.{}", $prefix, i),
+                    i,
+                    $fc,
+                    cal,
+                    now,
+                );
             }
         };
     }
 
-    scalar!(&profile.working.mode, "working.mode");
-    scalar!(&profile.working.pace, "working.pace");
-    scalar!(&profile.working.feedback, "working.feedback");
-    scalar!(&profile.working.pattern, "working.pattern");
+    scalar!(&profile.working.mode, "working.mode", FieldClass::Working);
+    scalar!(&profile.working.pace, "working.pace", FieldClass::Working);
+    scalar!(
+        &profile.working.feedback,
+        "working.feedback",
+        FieldClass::Working
+    );
+    scalar!(
+        &profile.working.pattern,
+        "working.pattern",
+        FieldClass::Working
+    );
     scalar!(
         &profile.identity.reasoning.style,
-        "identity.reasoning.style"
+        "identity.reasoning.style",
+        FieldClass::Identity
     );
     scalar!(
         &profile.identity.reasoning.pattern,
-        "identity.reasoning.pattern"
+        "identity.reasoning.pattern",
+        FieldClass::Identity
     );
     scalar!(
         &profile.identity.reasoning.intake,
-        "identity.reasoning.intake"
+        "identity.reasoning.intake",
+        FieldClass::Identity
     );
     scalar!(
         &profile.identity.reasoning.stance,
-        "identity.reasoning.stance"
+        "identity.reasoning.stance",
+        FieldClass::Identity
     );
-    list!(&profile.identity.core, "identity.core");
-    list!(&profile.domains, "domains");
-    list!(&profile.values, "values");
-    list!(&profile.signals.phrases, "signals.phrases");
-    list!(&profile.signals.avoidances, "signals.avoidances");
-    list!(&profile.signals.rhythms, "signals.rhythms");
-    list!(&profile.signals.framings, "signals.framings");
+    list!(
+        &profile.identity.core,
+        "identity.core",
+        FieldClass::Identity
+    );
+    list!(&profile.domains, "domains", FieldClass::Domain);
+    list!(&profile.values, "values", FieldClass::Value);
+    list!(
+        &profile.signals.phrases,
+        "signals.phrases",
+        FieldClass::Signal
+    );
+    list!(
+        &profile.signals.avoidances,
+        "signals.avoidances",
+        FieldClass::Signal
+    );
+    list!(
+        &profile.signals.rhythms,
+        "signals.rhythms",
+        FieldClass::Signal
+    );
+    list!(
+        &profile.signals.framings,
+        "signals.framings",
+        FieldClass::Signal
+    );
     for (key, fields) in &profile.extra {
         for (i, f) in fields.iter().enumerate() {
-            push_rows(&mut rows, f, &format!("extra.{}.{}", key, i), i);
+            push_rows(
+                &mut rows,
+                f,
+                &format!("extra.{}.{}", key, i),
+                i,
+                FieldClass::Extra,
+                cal,
+                now,
+            );
         }
     }
 
@@ -146,6 +220,16 @@ pub fn list_observations(profile: &ProfileDocument, q: &ObservationQuery) -> Vec
             }
             if let Some(t) = &q.term {
                 if !r.value.to_lowercase().contains(&t.to_lowercase()) {
+                    return false;
+                }
+            }
+            if let Some(o) = &q.orientation {
+                if !r.source.to_lowercase().contains(&o.to_lowercase()) {
+                    return false;
+                }
+            }
+            if let Some(s) = &q.session_ref {
+                if r.session_ref != *s {
                     return false;
                 }
             }

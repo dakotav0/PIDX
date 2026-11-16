@@ -10,11 +10,9 @@
 fn scrub_timestamps(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::Object(map) => {
-            if let Some(def) = map.get_mut("default") {
-                if let serde_json::Value::String(s) = def {
-                    if s.contains("T") && (s.contains("+00:00") || s.contains("Z")) {
-                        *s = "1970-01-01T00:00:00Z".to_string();
-                    }
+            if let Some(serde_json::Value::String(s)) = map.get_mut("default") {
+                if s.contains("T") && (s.contains("+00:00") || s.contains("Z")) {
+                    *s = "1970-01-01T00:00:00Z".to_string();
                 }
             }
             for v in map.values_mut() {

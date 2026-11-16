@@ -31,17 +31,23 @@ pub struct CompactReport {
 }
 
 /// Partition one list: live fields keep their relative order (dense), dead
-/// fields move to the archive with their original index.
+/// fields move to the archive with their original index. Records any slot index
+/// remappings (`old_path -> new_path`) for open queue items.
 fn compact_list(
     list: &mut Vec<ObservationField>,
     path: &str,
     archive: &mut Vec<ArchivedField>,
     report: &mut CompactReport,
+    remaps: &mut std::collections::HashMap<String, String>,
 ) {
     let mut live: Vec<ObservationField> = Vec::with_capacity(list.len());
     let original: Vec<ObservationField> = std::mem::take(list);
     for (i, field) in original.into_iter().enumerate() {
         if field.has_live() {
+            let new_idx = live.len();
+            if new_idx != i {
+                remaps.insert(format!("{path}.{i}"), format!("{path}.{new_idx}"));
+            }
             live.push(field);
         } else {
             report.fields_archived += 1;
@@ -53,9 +59,13 @@ fn compact_list(
 }
 
 /// Compact every field list in the profile. Returns the report.
+///
+/// Updates any unresolved `review_queue` or `delta_queue` field paths whose
+/// list slot indices shifted during compaction.
 pub fn compact_profile(profile: &mut ProfileDocument) -> CompactReport {
     let mut report = CompactReport::default();
     let mut archive = std::mem::take(&mut profile.archive);
+    let mut remaps = std::collections::HashMap::new();
 
     // Scalar fields — single ObservationFields, compacted in place.
     compact_scalar(
@@ -89,37 +99,60 @@ pub fn compact_profile(profile: &mut ProfileDocument) -> CompactReport {
         "identity.core",
         &mut archive,
         &mut report,
+        &mut remaps,
     );
-    compact_list(&mut profile.domains, "domains", &mut archive, &mut report);
-    compact_list(&mut profile.values, "values", &mut archive, &mut report);
+    compact_list(
+        &mut profile.domains,
+        "domains",
+        &mut archive,
+        &mut report,
+        &mut remaps,
+    );
+    compact_list(
+        &mut profile.values,
+        "values",
+        &mut archive,
+        &mut report,
+        &mut remaps,
+    );
     compact_list(
         &mut profile.signals.phrases,
         "signals.phrases",
         &mut archive,
         &mut report,
+        &mut remaps,
     );
     compact_list(
         &mut profile.signals.avoidances,
         "signals.avoidances",
         &mut archive,
         &mut report,
+        &mut remaps,
     );
     compact_list(
         &mut profile.signals.rhythms,
         "signals.rhythms",
         &mut archive,
         &mut report,
+        &mut remaps,
     );
     compact_list(
         &mut profile.signals.framings,
         "signals.framings",
         &mut archive,
         &mut report,
+        &mut remaps,
     );
 
     // Extra bucket — each key is its own list.
     for (key, fields) in profile.extra.iter_mut() {
-        compact_list(fields, &format!("extra.{key}"), &mut archive, &mut report);
+        compact_list(
+            fields,
+            &format!("extra.{key}"),
+            &mut archive,
+            &mut report,
+            &mut remaps,
+        );
     }
 
     // Working scalars
@@ -147,6 +180,23 @@ pub fn compact_profile(profile: &mut ProfileDocument) -> CompactReport {
         &mut archive,
         &mut report,
     );
+
+    if !remaps.is_empty() {
+        for item in &mut profile.review_queue {
+            if !item.resolved {
+                if let Some(new_path) = remaps.get(&item.field) {
+                    item.field = new_path.clone();
+                }
+            }
+        }
+        for item in &mut profile.delta_queue {
+            if !item.resolved {
+                if let Some(new_path) = remaps.get(&item.field) {
+                    item.field = new_path.clone();
+                }
+            }
+        }
+    }
 
     report.lists_compacted = 15 + profile.extra.len();
     report.archive_total = archive.len();
@@ -301,5 +351,47 @@ mod tests {
         assert_eq!(report.fields_archived, 0);
         assert_eq!(profile.signals.phrases.len(), 1);
         assert!(profile.archive.is_empty());
+    }
+
+    #[test]
+    fn compaction_remaps_open_review_and_delta_queue_paths() {
+        use crate::models::profile::{DeltaItem, ReviewItem};
+
+        let mut profile = ProfileDocument::new("test");
+        profile.signals.phrases = vec![
+            ObservationField {
+                observations: vec![obs(ObservationStatus::Rejected)],
+                ..Default::default()
+            },
+            ObservationField {
+                observations: vec![obs(ObservationStatus::Confirmed)],
+                ..Default::default()
+            },
+            ObservationField {
+                observations: vec![obs(ObservationStatus::Delta)],
+                ..Default::default()
+            },
+        ];
+        profile.review_queue.push(ReviewItem {
+            id: "r1".into(),
+            field: "signals.phrases.1".into(),
+            observation_index: 0,
+            effective_confidence: 0.1,
+            flagged_at: "2026-01-01T00:00:00Z".into(),
+            resolved: false,
+        });
+        profile.delta_queue.push(DeltaItem {
+            id: "d1".into(),
+            field: "signals.phrases.2".into(),
+            a: obs(ObservationStatus::Confirmed),
+            b: obs(ObservationStatus::Delta),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            resolved: false,
+        });
+
+        compact_profile(&mut profile);
+        assert_eq!(profile.signals.phrases.len(), 2);
+        assert_eq!(profile.review_queue[0].field, "signals.phrases.0");
+        assert_eq!(profile.delta_queue[0].field, "signals.phrases.1");
     }
 }

@@ -5,13 +5,18 @@ use uuid::Uuid;
 use crate::models::bridge::{
     BridgeObservation, BridgeObservationV2, BridgeOrigination, BridgePacket,
 };
-use crate::models::confidence::{Origination, CORROBORATION_BONUS};
+use crate::models::calibration::{refresh_calibration, CalibrationSeed};
+use crate::models::confidence::{get_base_confidence, Origination, CORROBORATION_BONUS};
 use crate::models::decay::FieldClass;
 use crate::models::evidence::{Evidence, RegisterMetricName};
 use crate::models::observation::{
     Observation, ObservationField, ObservationSource, ObservationStatus, ObservationValue,
 };
 use crate::models::profile::{BridgeLogEntry, DeltaItem, ProfileDocument, ProfileMeta, ReviewItem};
+use crate::models::reinforcement::{
+    field_class_for_path, reinforce_from_batch, ReinforcementResult,
+};
+use crate::models::semantic::SemanticHints;
 use crate::traits::IngestSource;
 
 // ── IngestSource for bridge observations ─────────────────────────────────────
@@ -287,18 +292,25 @@ fn values_match(existing: &ObservationValue, incoming: &serde_json::Value) -> bo
     }
 }
 
-/// Scan a list-field slice for an existing slot whose value matches `incoming`.
+/// Scan a list-field slice for an existing LIVE slot whose value matches `incoming`.
+///
+/// Skips dead slots (all observations Rejected/Archived) so re-ingested
+/// observations never share a slot with old rejected shells.
 /// Returns `Some((index, has_proposed_match))` if found, `None` otherwise.
 fn find_matching_field(
     fields: &[ObservationField],
     incoming: &serde_json::Value,
 ) -> Option<(usize, bool)> {
     for (i, field) in fields.iter().enumerate() {
-        if field
-            .observations
-            .iter()
-            .any(|o| values_match(&o.value, incoming))
-        {
+        if !field.has_live() {
+            continue;
+        }
+        if field.observations.iter().any(|o| {
+            !matches!(
+                o.status,
+                ObservationStatus::Rejected | ObservationStatus::Archived
+            ) && values_match(&o.value, incoming)
+        }) {
             let has_proposed = field.observations.iter().any(|o| {
                 o.status == ObservationStatus::Proposed && values_match(&o.value, incoming)
             });
@@ -331,17 +343,39 @@ fn ingest_evidence_value(profile: &mut ProfileDocument, value: &serde_json::Valu
     }
 }
 
+fn is_conflict(
+    field: &str,
+    existing: &ObservationValue,
+    incoming: &serde_json::Value,
+    hints: Option<&SemanticHints>,
+) -> bool {
+    if !values_conflict(existing, incoming) {
+        return false;
+    }
+    if let (Some(h), ObservationValue::Text(a), serde_json::Value::String(b)) =
+        (hints, existing, incoming)
+    {
+        if h.are_equivalent(field, a, b) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Routes `field`/`value` to the right `ObservationField`, applies delta detection,
-/// and increments `proposed`/`deltas`. The caller is responsible for building the
-/// correct `BridgeObsSource` from whichever packet format it is processing.
+/// and increments `proposed`/`deltas`. Records ingested `(field, value, session_ref)`
+/// tuples in `batch` for downstream reinforcement.
+#[allow(clippy::too_many_arguments)]
 fn ingest_one_observation(
     profile: &mut ProfileDocument,
     field: &str,
     value: &serde_json::Value,
     src: &BridgeObsSource<'_>,
+    hints: Option<&SemanticHints>,
     proposed: &mut usize,
     deltas: &mut usize,
     extra_keys: &mut std::collections::HashSet<String>,
+    batch: &mut Vec<IngestBatchEntry>,
 ) {
     if field == "register.evidence" {
         ingest_evidence_value(profile, value);
@@ -361,7 +395,7 @@ fn ingest_one_observation(
     };
 
     let mut new_obs = Observation {
-        value: obs_value,
+        value: obs_value.clone(),
         source,
         confidence: base_conf,
         weight: 1.0,
@@ -383,28 +417,58 @@ fn ingest_one_observation(
         extra_keys.insert(field.to_string());
     }
 
+    let fc = field_class_for_path(field);
+    let (hardening, max_w) = profile
+        .meta
+        .calibration
+        .as_ref()
+        .map(|cal| (cal.hardening_for(fc), cal.max_weight_for(fc)))
+        .unwrap_or((1.2, 5.0));
+
     match route_field(profile, field, value) {
         FieldRoute::RegisterEvidence => return,
         FieldRoute::DedupField(f) => {
             f.proposal_count = f.proposal_count.saturating_add(1);
+            // Refresh weight & timestamp on matching proposed observation when
+            // re-proposed from another session.
+            for o in f.observations.iter_mut() {
+                if o.status == ObservationStatus::Proposed
+                    && values_match(&o.value, value)
+                    && o.source.session_ref != src.session_ref
+                {
+                    o.weight = (o.weight * hardening).min(max_w);
+                    o.revision = o.revision.saturating_add(1);
+                    if !src.timestamp.is_empty() {
+                        o.source.timestamp = src.timestamp.to_string();
+                    }
+                    o.confidence = o.confidence.max(base_conf);
+                }
+            }
+            batch.push((field.to_string(), obs_value, src.session_ref.to_string()));
             *proposed += 1;
         }
         FieldRoute::Field(f, _fc) => {
             // Same-session re-assertion of an existing value is a duplicate
-            // (a packet ingested twice, e.g. adap-cli). Corroborate in place
-            // instead of appending a twin — this is what kept forming
-            // confirmed+proposed duplicate pairs in live profiles.
+            // (a packet ingested twice, e.g. adap-cli).
             let dup_idx = f.observations.iter().position(|o| {
                 o.source.session_ref == src.session_ref && values_match(&o.value, value)
             });
             if let Some(idx) = dup_idx {
-                // Re-assertion hardens the existing observation; status is kept.
-                f.observations[idx].weight += 1.0;
+                let existing = &mut f.observations[idx];
+                // Never bump weight on rejected/archived tombstones.
+                if !matches!(
+                    existing.status,
+                    ObservationStatus::Rejected | ObservationStatus::Archived
+                ) {
+                    existing.weight = (existing.weight + 1.0).min(max_w);
+                    existing.revision = existing.revision.saturating_add(1);
+                }
                 return;
             }
 
             let conflict_idx = f.observations.iter().position(|o| {
-                o.status == ObservationStatus::Confirmed && values_conflict(&o.value, value)
+                o.status == ObservationStatus::Confirmed
+                    && is_conflict(field, &o.value, value, hints)
             });
             if let Some(idx) = conflict_idx {
                 // Park the newcomer as a delta. The existing CONFIRMED
@@ -425,6 +489,7 @@ fn ingest_one_observation(
                 *deltas += 1;
             } else {
                 f.observations.push(new_obs);
+                batch.push((field.to_string(), obs_value, src.session_ref.to_string()));
                 *proposed += 1;
             }
         }
@@ -435,29 +500,53 @@ fn ingest_one_observation(
     }
 }
 
-// ── Main ingestion function ───────────────────────────────────────────────────
+/// Validate that a `BridgePacket` carries a parseable RFC 3339 or RFC 2822 timestamp.
+pub fn validate_bridge_timestamp(packet: &BridgePacket) -> Result<(), String> {
+    let ts = packet.effective_timestamp();
+    if chrono::DateTime::parse_from_rfc3339(ts).is_err()
+        && chrono::DateTime::parse_from_rfc2822(ts).is_err()
+    {
+        return Err(format!("invalid bridge packet: invalid timestamp '{ts}'"));
+    }
+    Ok(())
+}
 
-/// Ingest a `BridgePacket` into the profile.
-///
-/// Handles both the v0.1 flat `observations` array and the v0.2 field-keyed
-/// `observations_proposed` map. After proposing observations, any prefixes
-/// listed in `deltas_flagged.confirm` are auto-confirmed (same as calling
-/// `confirm_all_proposed` on each). If the packet carries `dyadic_notes`,
-/// they are stored as a decay-exempt annotation on the profile.
-///
-/// Returns `(observations_proposed, deltas_flagged, extra_keys)`.
-/// `extra_keys` lists which catch-all bucket keys were touched — these are
-/// field paths that have no dedicated slot in the profile (e.g. "moment",
-/// "relational", "pattern"). Callers should surface this so producers learn
-/// what vocabulary the engine doesn't yet speak natively.
-pub fn ingest_bridge_packet(
+/// Batch entry recorded for each observation ingested from a bridge packet:
+/// `(field_path, value, session_ref)`.
+pub type IngestBatchEntry = (String, ObservationValue, String);
+
+/// Return payload from `ingest_bridge_packet_with_batch`.
+pub type IngestBatchResult = (usize, usize, Vec<String>, Vec<IngestBatchEntry>);
+
+/// Ingest a `BridgePacket` into the profile, returning `(proposed, deltas, extra_keys, batch)`.
+pub fn ingest_bridge_packet_with_batch(
     profile: &mut ProfileDocument,
     packet: &BridgePacket,
     filename: &str,
-) -> (usize, usize, Vec<String>) {
+) -> IngestBatchResult {
+    ingest_bridge_packet_with_batch_hints(profile, packet, filename, None)
+}
+
+fn ingest_bridge_packet_with_batch_hints(
+    profile: &mut ProfileDocument,
+    packet: &BridgePacket,
+    filename: &str,
+    hints: Option<&SemanticHints>,
+) -> IngestBatchResult {
     let mut proposed = 0usize;
     let mut deltas = 0usize;
     let mut extra_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut batch: Vec<IngestBatchEntry> = Vec::new();
+    let merged_hints = match (packet.semantic_hints.as_ref(), hints) {
+        (Some(p), Some(h)) => {
+            let mut m = p.clone();
+            m.merge(h);
+            Some(m)
+        }
+        (Some(p), None) => Some(p.clone()),
+        (None, Some(h)) => Some(h.clone()),
+        (None, None) => None,
+    };
 
     // ── v0.1: flat observations array ─────────────────────────────────────────
     for bo in &packet.observations {
@@ -467,9 +556,11 @@ pub fn ingest_bridge_packet(
             &bo.field,
             &bo.value,
             &src,
+            merged_hints.as_ref(),
             &mut proposed,
             &mut deltas,
             &mut extra_keys,
+            &mut batch,
         );
     }
 
@@ -485,9 +576,11 @@ pub fn ingest_bridge_packet(
                 field_key,
                 &obs_v2.value,
                 &src,
+                merged_hints.as_ref(),
                 &mut proposed,
                 &mut deltas,
                 &mut extra_keys,
+                &mut batch,
             );
         }
     }
@@ -524,11 +617,18 @@ pub fn ingest_bridge_packet(
     }
 
     // ── Audit log ─────────────────────────────────────────────────────────────
+    let (flagged_revisions, flagged_deprecations) = packet
+        .deltas_flagged
+        .as_ref()
+        .map(|f| (f.revise.clone(), f.deprecate.clone()))
+        .unwrap_or_default();
     profile.bridge_log.processed.push(BridgeLogEntry {
         filename: filename.to_string(),
         ingested_at: crate::models::profile::ProfileMeta::now_utc(),
         observations_proposed: proposed as u32,
         deltas_flagged: deltas as u32,
+        flagged_revisions,
+        flagged_deprecations,
     });
     profile
         .bridge_log
@@ -538,7 +638,75 @@ pub fn ingest_bridge_packet(
     let mut extra_vec: Vec<String> = extra_keys.into_iter().collect();
     extra_vec.sort();
 
+    (proposed, deltas, extra_vec, batch)
+}
+
+// ── Main ingestion function ───────────────────────────────────────────────────
+
+/// Ingest a `BridgePacket` into the profile.
+///
+/// Handles both the v0.1 flat `observations` array and the v0.2 field-keyed
+/// `observations_proposed` map. After proposing observations, any prefixes
+/// listed in `deltas_flagged.confirm` are auto-confirmed (same as calling
+/// `confirm_all_proposed` on each). If the packet carries `dyadic_notes`,
+/// they are stored as a decay-exempt annotation on the profile.
+///
+/// Returns `(observations_proposed, deltas_flagged, extra_keys)`.
+/// `extra_keys` lists which catch-all bucket keys were touched — these are
+/// field paths that have no dedicated slot in the profile (e.g. "moment",
+/// "relational", "pattern"). Callers should surface this so producers learn
+/// what vocabulary the engine doesn't yet speak natively.
+pub fn ingest_bridge_packet(
+    profile: &mut ProfileDocument,
+    packet: &BridgePacket,
+    filename: &str,
+) -> (usize, usize, Vec<String>) {
+    let (proposed, deltas, extra_vec, _batch) =
+        ingest_bridge_packet_with_batch(profile, packet, filename);
     (proposed, deltas, extra_vec)
+}
+
+/// Full ingestion + weight/calibration update pipeline.
+///
+/// 1. Ingests packet observations
+/// 2. Runs batch passive reinforcement (bumps weight on matching confirmed observations)
+/// 3. Runs idempotent corroboration across independent orientations
+/// 4. Refreshes calibration if present and recomputes `overall_confidence`
+///
+/// Returns `(proposed_count, delta_count, extra_keys, reinforcement_result)`.
+pub fn ingest_and_update(
+    profile: &mut ProfileDocument,
+    packet: &BridgePacket,
+    filename: &str,
+    hints: Option<&SemanticHints>,
+) -> (usize, usize, Vec<String>, ReinforcementResult) {
+    let merged_hints = match (packet.semantic_hints.as_ref(), hints) {
+        (Some(p), Some(h)) => {
+            let mut m = p.clone();
+            m.merge(h);
+            Some(m)
+        }
+        (Some(p), None) => Some(p.clone()),
+        (None, Some(h)) => Some(h.clone()),
+        (None, None) => None,
+    };
+    let (proposed, deltas, extra_keys, batch) =
+        ingest_bridge_packet_with_batch_hints(profile, packet, filename, merged_hints.as_ref());
+    let r = reinforce_from_batch(profile, &batch, None, merged_hints.as_ref());
+    run_corroboration(profile);
+    refresh_calibration(profile);
+    profile.recompute_overall_confidence();
+    (proposed, deltas, extra_keys, r)
+}
+
+/// Legacy wrapper for `ingest_and_update`.
+pub fn ingest_and_reinforce(
+    profile: &mut ProfileDocument,
+    packet: &BridgePacket,
+    filename: &str,
+) -> (usize, usize, ReinforcementResult) {
+    let (proposed, deltas, _extra_keys, r) = ingest_and_update(profile, packet, filename, None);
+    (proposed, deltas, r)
 }
 
 // ── Corroboration ─────────────────────────────────────────────────────────────
@@ -546,15 +714,13 @@ pub fn ingest_bridge_packet(
 /// Apply the corroboration confidence bonus across all confirmed observations.
 ///
 /// If ≥2 independent orientations have confirmed the same value in the same field,
-/// each confirming observation gets +0.08 confidence (capped at 1.0) and its
-/// weight is set to 1.0. This rewards multi-source agreement.
+/// each confirming observation is ensured at least `base_confidence + 0.08`
+/// (capped at 1.0). Idempotent across repeated calls and preserves `obs.weight`.
 ///
-/// Returns the number of observations that received the bonus.
+/// Returns the number of observations that received the bonus on this pass.
 pub fn run_corroboration(profile: &mut ProfileDocument) -> usize {
     let mut boosted = 0;
 
-    // corroborate_field takes a single &mut ObservationField — safe to call
-    // repeatedly because each call borrows a different part of the profile.
     corroborate_field(&mut profile.identity.reasoning.style, &mut boosted);
     corroborate_field(&mut profile.identity.reasoning.pattern, &mut boosted);
     corroborate_field(&mut profile.identity.reasoning.intake, &mut boosted);
@@ -586,16 +752,22 @@ pub fn run_corroboration(profile: &mut ProfileDocument) -> usize {
     corroborate_field(&mut profile.working.feedback, &mut boosted);
     corroborate_field(&mut profile.working.pattern, &mut boosted);
 
+    for fields in profile.extra.values_mut() {
+        for f in fields {
+            corroborate_field(f, &mut boosted);
+        }
+    }
+
     boosted
 }
 
 /// Apply the corroboration bonus to a single `ObservationField`.
 ///
 /// Groups confirmed observations by a canonical value key. If a group has
-/// observations from ≥2 different orientations, all observations in the group
-/// receive the bonus.
+/// observations from ≥2 different orientations, each observation's confidence
+/// is raised to at least `base_confidence + CORROBORATION_BONUS` (capped at 1.0),
+/// without overwriting `weight` or re-applying the bonus on subsequent runs.
 fn corroborate_field(field: &mut ObservationField, boosted: &mut usize) {
-    // Collect indices of confirmed observations.
     let confirmed_indices: Vec<usize> = field
         .observations
         .iter()
@@ -608,14 +780,12 @@ fn corroborate_field(field: &mut ObservationField, boosted: &mut usize) {
         return;
     }
 
-    // Group by canonical value key (label for Domain, lowercased text for Text).
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for &i in &confirmed_indices {
         let key = value_key(&field.observations[i].value);
         groups.entry(key).or_default().push(i);
     }
 
-    // For each group with ≥2 independent orientations, apply the bonus.
     for group_indices in groups.values() {
         if group_indices.len() < 2 {
             continue;
@@ -629,9 +799,10 @@ fn corroborate_field(field: &mut ObservationField, boosted: &mut usize) {
         if orientation_count >= 2 {
             for &i in group_indices {
                 let obs = &mut field.observations[i];
-                if obs.confidence < 1.0 {
-                    obs.confidence = (obs.confidence + CORROBORATION_BONUS).min(1.0);
-                    obs.weight = 1.0;
+                let base = get_base_confidence(obs.source.origination, &obs.source.orientation);
+                let target = (base + CORROBORATION_BONUS).min(1.0);
+                if obs.confidence + 1e-9 < target {
+                    obs.confidence = target;
                     *boosted += 1;
                 }
             }
@@ -648,175 +819,380 @@ fn value_key(v: &ObservationValue) -> String {
     }
 }
 
-// ── Bulk confirm ─────────────────────────────────────────────────────────────
+/// Apply proposal-count hardening when a proposed observation is confirmed.
+fn apply_confirmation_weight(
+    obs: &mut Observation,
+    proposal_count: u32,
+    path: &str,
+    cal: Option<&CalibrationSeed>,
+) {
+    let fc = field_class_for_path(path);
+    let (hardening, max_w) = cal
+        .map(|c| (c.hardening_for(fc), c.max_weight_for(fc)))
+        .unwrap_or((1.2, 5.0));
+    if proposal_count > 1 {
+        let extra = (proposal_count - 1).min(16) as i32;
+        let target = (obs.weight * hardening.powi(extra)).min(max_w);
+        if target > obs.weight {
+            obs.weight = target;
+        }
+    }
+    obs.revision = obs.revision.saturating_add(1);
+}
 
-/// Flip every `Proposed` observation to `Confirmed` in all fields whose path
-/// starts with `prefix`. Returns the paths that were actually modified.
-///
-/// Used by both the CLI's `confirm-all` command and the Tauri `confirm_all` command.
-pub fn confirm_all_proposed(profile: &mut ProfileDocument, prefix: &str) -> Vec<String> {
-    // Immutable pass: collect paths of fields that have at least one Proposed obs.
-    let matching: Vec<String> = {
-        let mut v = Vec::new();
-        let mut push_if = |path: &str, field: &ObservationField| {
-            if path.starts_with(prefix)
-                && field
-                    .observations
-                    .iter()
-                    .any(|o| o.status == ObservationStatus::Proposed)
-            {
-                v.push(path.to_string());
-            }
+/// Collect all `(path, &ObservationField)` pairs in the profile in canonical order.
+fn all_field_paths(profile: &ProfileDocument) -> Vec<String> {
+    let mut v = Vec::new();
+    for i in 0..profile.identity.core.len() {
+        v.push(format!("identity.core.{i}"));
+    }
+    v.push("identity.reasoning.style".into());
+    v.push("identity.reasoning.pattern".into());
+    v.push("identity.reasoning.intake".into());
+    v.push("identity.reasoning.stance".into());
+    for i in 0..profile.domains.len() {
+        v.push(format!("domains.{i}"));
+    }
+    for i in 0..profile.values.len() {
+        v.push(format!("values.{i}"));
+    }
+    for i in 0..profile.signals.phrases.len() {
+        v.push(format!("signals.phrases.{i}"));
+    }
+    for i in 0..profile.signals.avoidances.len() {
+        v.push(format!("signals.avoidances.{i}"));
+    }
+    for i in 0..profile.signals.rhythms.len() {
+        v.push(format!("signals.rhythms.{i}"));
+    }
+    for i in 0..profile.signals.framings.len() {
+        v.push(format!("signals.framings.{i}"));
+    }
+    v.push("working.mode".into());
+    v.push("working.pace".into());
+    v.push("working.feedback".into());
+    v.push("working.pattern".into());
+    for (key, fields) in &profile.extra {
+        for i in 0..fields.len() {
+            v.push(format!("extra.{key}.{i}"));
+        }
+    }
+    v
+}
+
+/// Action for `curate_proposed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurateAction {
+    Confirm,
+    Reject,
+}
+
+/// Filter criteria for agent-scoped queue curation (`curate_proposed`).
+#[derive(Debug, Default, Clone)]
+pub struct CurateFilter<'a> {
+    pub path_prefix: &'a str,
+    pub orientation: Option<&'a str>,
+    pub session_ref: Option<&'a str>,
+    pub min_confidence: Option<f64>,
+}
+
+/// Result of a batch queue curation pass.
+#[derive(Debug, Clone, Default)]
+pub struct CurateResult {
+    pub observations_updated: usize,
+    pub fields: Vec<String>,
+}
+
+/// Confirm or reject matching `Proposed` observations under optional provenance
+/// and confidence filters. Updates weights, corroboration, calibration, and
+/// `overall_confidence` when confirming.
+pub fn curate_proposed(
+    profile: &mut ProfileDocument,
+    filter: &CurateFilter<'_>,
+    action: CurateAction,
+) -> CurateResult {
+    let paths = all_field_paths(profile);
+    let cal_opt = profile.meta.calibration.clone();
+    let mut result = CurateResult::default();
+    let orient_filter = filter.orientation.map(|s| s.trim().to_lowercase());
+
+    for path in paths {
+        if !path.starts_with(filter.path_prefix) {
+            continue;
+        }
+        let Some(field) = resolve_field_mut(profile, &path) else {
+            continue;
         };
-        for (i, f) in profile.identity.core.iter().enumerate() {
-            push_if(&format!("identity.core.{i}"), f);
-        }
-        push_if(
-            "identity.reasoning.style",
-            &profile.identity.reasoning.style,
-        );
-        push_if(
-            "identity.reasoning.pattern",
-            &profile.identity.reasoning.pattern,
-        );
-        push_if(
-            "identity.reasoning.intake",
-            &profile.identity.reasoning.intake,
-        );
-        push_if(
-            "identity.reasoning.stance",
-            &profile.identity.reasoning.stance,
-        );
-        for (i, f) in profile.domains.iter().enumerate() {
-            push_if(&format!("domains.{i}"), f);
-        }
-        for (i, f) in profile.values.iter().enumerate() {
-            push_if(&format!("values.{i}"), f);
-        }
-        for (i, f) in profile.signals.phrases.iter().enumerate() {
-            push_if(&format!("signals.phrases.{i}"), f);
-        }
-        for (i, f) in profile.signals.avoidances.iter().enumerate() {
-            push_if(&format!("signals.avoidances.{i}"), f);
-        }
-        for (i, f) in profile.signals.rhythms.iter().enumerate() {
-            push_if(&format!("signals.rhythms.{i}"), f);
-        }
-        for (i, f) in profile.signals.framings.iter().enumerate() {
-            push_if(&format!("signals.framings.{i}"), f);
-        }
-        push_if("working.mode", &profile.working.mode);
-        push_if("working.pace", &profile.working.pace);
-        push_if("working.feedback", &profile.working.feedback);
-        push_if("working.pattern", &profile.working.pattern);
-        for (key, fields) in &profile.extra {
-            for (i, field) in fields.iter().enumerate() {
-                push_if(&format!("extra.{key}.{i}"), field);
-            }
-        }
-        v
-    };
+        let proposal_count = field.proposal_count;
+        let mut field_touched = false;
 
-    let mut confirmed_paths = Vec::new();
-    for path in &matching {
-        let field_opt = resolve_field_mut(profile, path);
-        if let Some(field) = field_opt {
-            let mut any = false;
-            for obs in field.observations.iter_mut() {
-                if obs.status == ObservationStatus::Proposed {
-                    obs.status = ObservationStatus::Confirmed;
-                    any = true;
+        for obs in field.observations.iter_mut() {
+            if obs.status != ObservationStatus::Proposed {
+                continue;
+            }
+            if let Some(ref o_filter) = orient_filter {
+                if !obs.source.orientation.to_lowercase().contains(o_filter) {
+                    continue;
                 }
             }
-            if any {
-                confirmed_paths.push(path.clone());
+            if let Some(sess) = filter.session_ref {
+                if obs.source.session_ref != sess {
+                    continue;
+                }
+            }
+            if let Some(min_c) = filter.min_confidence {
+                if obs.confidence < min_c {
+                    continue;
+                }
+            }
+            match action {
+                CurateAction::Confirm => {
+                    obs.status = ObservationStatus::Confirmed;
+                    apply_confirmation_weight(obs, proposal_count, &path, cal_opt.as_ref());
+                }
+                CurateAction::Reject => {
+                    obs.status = ObservationStatus::Rejected;
+                    obs.revision = obs.revision.saturating_add(1);
+                }
+            }
+            result.observations_updated += 1;
+            field_touched = true;
+        }
+
+        if field_touched {
+            result.fields.push(path);
+        }
+    }
+
+    if result.observations_updated > 0 {
+        if action == CurateAction::Confirm {
+            run_corroboration(profile);
+        }
+        refresh_calibration(profile);
+        profile.recompute_overall_confidence();
+    }
+
+    result
+}
+
+/// Flip a single `Proposed` observation to `Confirmed` or `Rejected`.
+///
+/// When `index` is `None`, automatically selects the first `Proposed` observation
+/// in the field (avoiding stale `Rejected` shells at index 0).
+/// Returns `(resolved_index, display_value)`.
+pub fn flip_one_observation(
+    profile: &mut ProfileDocument,
+    path: &str,
+    index: Option<usize>,
+    target_status: ObservationStatus,
+) -> Result<(usize, String), String> {
+    if !matches!(
+        target_status,
+        ObservationStatus::Confirmed | ObservationStatus::Rejected
+    ) {
+        return Err("target_status must be Confirmed or Rejected".to_string());
+    }
+
+    let cal_opt = profile.meta.calibration.clone();
+    let (resolved_idx, display_val) = {
+        let field = resolve_field_mut(profile, path)
+            .ok_or_else(|| format!("unknown field path '{path}'"))?;
+        let len = field.observations.len();
+        let idx = match index {
+            Some(i) => i,
+            None => field
+                .observations
+                .iter()
+                .position(|o| o.status == ObservationStatus::Proposed)
+                .ok_or_else(|| format!("no Proposed observation in '{path}'"))?,
+        };
+        let proposal_count = field.proposal_count;
+        let obs = field
+            .observations
+            .get_mut(idx)
+            .ok_or_else(|| format!("index {idx} out of range (field has {len} observations)"))?;
+        if obs.status != ObservationStatus::Proposed {
+            return Err(format!("observation is {:?}, not Proposed", obs.status));
+        }
+        obs.status = target_status;
+        if target_status == ObservationStatus::Confirmed {
+            apply_confirmation_weight(obs, proposal_count, path, cal_opt.as_ref());
+        } else {
+            obs.revision = obs.revision.saturating_add(1);
+        }
+        (idx, format!("{:?}", obs.value))
+    };
+
+    if target_status == ObservationStatus::Confirmed {
+        run_corroboration(profile);
+    }
+    refresh_calibration(profile);
+    profile.recompute_overall_confidence();
+
+    Ok((resolved_idx, display_val))
+}
+
+/// Resolve an open `DeltaItem` by choosing `"a"` or `"b"`.
+///
+/// Matches observations in the target field by provenance (value + session_ref)
+/// rather than `status == Delta`, because the incumbent confirmed side remains
+/// `Confirmed` while only the newcomer enters `Delta`.
+pub fn resolve_delta_conflict(
+    profile: &mut ProfileDocument,
+    delta_id: &str,
+    keep: &str,
+) -> Result<String, String> {
+    if keep != "a" && keep != "b" {
+        return Err("keep must be \"a\" or \"b\"".to_string());
+    }
+
+    let (field_path, keep_obs, reject_obs) = {
+        let d = profile
+            .delta_queue
+            .iter()
+            .find(|d| d.id == delta_id && !d.resolved)
+            .ok_or_else(|| format!("delta '{delta_id}' not found or already resolved"))?;
+        if keep == "a" {
+            (d.field.clone(), d.a.clone(), d.b.clone())
+        } else {
+            (d.field.clone(), d.b.clone(), d.a.clone())
+        }
+    };
+
+    if let Some(d) = profile.delta_queue.iter_mut().find(|d| d.id == delta_id) {
+        d.resolved = true;
+    }
+
+    if let Some(field) = resolve_field_mut(profile, &field_path) {
+        for obs in field.observations.iter_mut() {
+            if obs.value == keep_obs.value && obs.source.session_ref == keep_obs.source.session_ref
+            {
+                obs.status = ObservationStatus::Confirmed;
+                obs.revision = obs.revision.saturating_add(1);
+            } else if obs.value == reject_obs.value
+                && obs.source.session_ref == reject_obs.source.session_ref
+            {
+                obs.status = ObservationStatus::Rejected;
+                obs.revision = obs.revision.saturating_add(1);
             }
         }
     }
-    confirmed_paths
+
+    run_corroboration(profile);
+    refresh_calibration(profile);
+    profile.recompute_overall_confidence();
+    Ok(field_path)
+}
+
+/// Process an open `ReviewItem`: `"solidify"` (alias `"keep"`) marks the
+/// observation decay-exempt and confirmed; `"discard"` archives it.
+pub fn process_review_item(
+    profile: &mut ProfileDocument,
+    review_id: &str,
+    action: &str,
+) -> Result<(String, usize, Option<ObservationValue>), String> {
+    let normalized = match action {
+        "solidify" | "keep" => "solidify",
+        "discard" => "discard",
+        _ => return Err("action must be \"solidify\" or \"discard\"".to_string()),
+    };
+
+    let (field_path, obs_idx) = {
+        let r = profile
+            .review_queue
+            .iter()
+            .find(|r| r.id == review_id && !r.resolved)
+            .ok_or_else(|| format!("review item '{review_id}' not found or already resolved"))?;
+        (r.field.clone(), r.observation_index)
+    };
+
+    if let Some(r) = profile.review_queue.iter_mut().find(|r| r.id == review_id) {
+        r.resolved = true;
+    }
+
+    let mut val = None;
+    if let Some(field) = resolve_field_mut(profile, &field_path) {
+        if let Some(obs) = field.observations.get_mut(obs_idx) {
+            if normalized == "solidify" {
+                obs.decay_exempt = true;
+                obs.weight = obs.weight.max(1.0);
+                obs.status = ObservationStatus::Confirmed;
+            } else {
+                obs.status = ObservationStatus::Archived;
+            }
+            obs.revision = obs.revision.saturating_add(1);
+            val = Some(obs.value.clone());
+        }
+    }
+
+    refresh_calibration(profile);
+    profile.recompute_overall_confidence();
+    Ok((field_path, obs_idx, val))
+}
+
+/// Clear queues or unconfirmed observations (`"deltas"`, `"reviews"`, `"proposed"`, `"all"`).
+///
+/// Clearing `"deltas"` also rejects any orphaned `Delta` observations on fields so
+/// fields don't stay blocked. Returns total items cleared.
+pub fn clear_queues(profile: &mut ProfileDocument, target: &str) -> Result<usize, String> {
+    if !matches!(target, "deltas" | "reviews" | "proposed" | "all") {
+        return Err("target must be \"deltas\", \"reviews\", \"proposed\", or \"all\"".to_string());
+    }
+
+    let mut cleared_count = 0usize;
+    if target == "deltas" || target == "all" {
+        cleared_count += profile.delta_queue.len();
+        profile.delta_queue.clear();
+        for path in all_field_paths(profile) {
+            if let Some(field) = resolve_field_mut(profile, &path) {
+                for obs in &mut field.observations {
+                    if obs.status == ObservationStatus::Delta {
+                        obs.status = ObservationStatus::Rejected;
+                    }
+                }
+            }
+        }
+    }
+    if target == "reviews" || target == "all" {
+        cleared_count += profile.review_queue.len();
+        profile.review_queue.clear();
+    }
+    if target == "proposed" || target == "all" {
+        let res = curate_proposed(profile, &CurateFilter::default(), CurateAction::Reject);
+        cleared_count += res.observations_updated;
+    }
+    if cleared_count > 0 {
+        profile.recompute_overall_confidence();
+    }
+    Ok(cleared_count)
+}
+
+/// Flip every `Proposed` observation to `Confirmed` in all fields whose path
+/// starts with `prefix`. Returns the paths that were actually modified.
+pub fn confirm_all_proposed(profile: &mut ProfileDocument, prefix: &str) -> Vec<String> {
+    curate_proposed(
+        profile,
+        &CurateFilter {
+            path_prefix: prefix,
+            ..Default::default()
+        },
+        CurateAction::Confirm,
+    )
+    .fields
 }
 
 /// Flip every `Proposed` observation to `Rejected` in all fields whose path
 /// starts with `prefix`. Returns the paths that were actually modified.
 pub fn reject_all_proposed(profile: &mut ProfileDocument, prefix: &str) -> Vec<String> {
-    let matching: Vec<String> = {
-        let mut v = Vec::new();
-        let mut push_if = |path: &str, field: &ObservationField| {
-            if path.starts_with(prefix)
-                && field
-                    .observations
-                    .iter()
-                    .any(|o| o.status == ObservationStatus::Proposed)
-            {
-                v.push(path.to_string());
-            }
-        };
-        for (i, f) in profile.identity.core.iter().enumerate() {
-            push_if(&format!("identity.core.{i}"), f);
-        }
-        push_if(
-            "identity.reasoning.style",
-            &profile.identity.reasoning.style,
-        );
-        push_if(
-            "identity.reasoning.pattern",
-            &profile.identity.reasoning.pattern,
-        );
-        push_if(
-            "identity.reasoning.intake",
-            &profile.identity.reasoning.intake,
-        );
-        push_if(
-            "identity.reasoning.stance",
-            &profile.identity.reasoning.stance,
-        );
-        for (i, f) in profile.domains.iter().enumerate() {
-            push_if(&format!("domains.{i}"), f);
-        }
-        for (i, f) in profile.values.iter().enumerate() {
-            push_if(&format!("values.{i}"), f);
-        }
-        for (i, f) in profile.signals.phrases.iter().enumerate() {
-            push_if(&format!("signals.phrases.{i}"), f);
-        }
-        for (i, f) in profile.signals.avoidances.iter().enumerate() {
-            push_if(&format!("signals.avoidances.{i}"), f);
-        }
-        for (i, f) in profile.signals.rhythms.iter().enumerate() {
-            push_if(&format!("signals.rhythms.{i}"), f);
-        }
-        for (i, f) in profile.signals.framings.iter().enumerate() {
-            push_if(&format!("signals.framings.{i}"), f);
-        }
-        push_if("working.mode", &profile.working.mode);
-        push_if("working.pace", &profile.working.pace);
-        push_if("working.feedback", &profile.working.feedback);
-        push_if("working.pattern", &profile.working.pattern);
-        for (key, fields) in &profile.extra {
-            for (i, field) in fields.iter().enumerate() {
-                push_if(&format!("extra.{key}.{i}"), field);
-            }
-        }
-        v
-    };
-
-    let mut rejected_paths = Vec::new();
-    for path in &matching {
-        let field_opt = resolve_field_mut(profile, path);
-        if let Some(field) = field_opt {
-            let mut any = false;
-            for obs in field.observations.iter_mut() {
-                if obs.status == ObservationStatus::Proposed {
-                    obs.status = ObservationStatus::Rejected;
-                    any = true;
-                }
-            }
-            if any {
-                rejected_paths.push(path.clone());
-            }
-        }
-    }
-    rejected_paths
+    curate_proposed(
+        profile,
+        &CurateFilter {
+            path_prefix: prefix,
+            ..Default::default()
+        },
+        CurateAction::Reject,
+    )
+    .fields
 }
 
 /// Resolve a public field path to its mutable observation field.
@@ -1004,6 +1380,12 @@ pub fn run_decay_pass(profile: &mut ProfileDocument, threshold: f64) -> usize {
             &profile.working.pattern,
             FieldClass::Working,
         );
+        // Extra
+        for (key, fields) in &profile.extra {
+            for (i, f) in fields.iter().enumerate() {
+                scan(&mut v, &format!("extra.{key}.{i}"), f, FieldClass::Extra);
+            }
+        }
 
         v
     };
@@ -1020,17 +1402,33 @@ pub fn run_decay_pass(profile: &mut ProfileDocument, threshold: f64) -> usize {
         })
         .collect();
 
-    let count = to_flag.len();
+    // Respect cleanup_policy.mode == "background" for fast-moving classes
+    // (Signal / Extra / Working / Domain); Identity/Value always prompt.
+    let bg_mode = profile.meta.cleanup_policy.mode == "background";
+    let mut count = 0usize;
     for (path, obs_idx, eff_conf) in to_flag {
-        profile.review_queue.push(ReviewItem {
-            id: Uuid::new_v4().to_string(),
-            field: path,
-            observation_index: obs_idx,
-            effective_confidence: eff_conf,
-            flagged_at: ProfileMeta::now_utc(),
-            resolved: false,
-        });
+        let fc = field_class_for_path(&path);
+        if bg_mode && !matches!(fc, FieldClass::Identity | FieldClass::Value) {
+            if let Some(field) = resolve_field_mut(profile, &path) {
+                if let Some(obs) = field.observations.get_mut(obs_idx) {
+                    obs.status = ObservationStatus::Archived;
+                    obs.revision = obs.revision.saturating_add(1);
+                    count += 1;
+                }
+            }
+        } else {
+            profile.review_queue.push(ReviewItem {
+                id: Uuid::new_v4().to_string(),
+                field: path,
+                observation_index: obs_idx,
+                effective_confidence: eff_conf,
+                flagged_at: ProfileMeta::now_utc(),
+                resolved: false,
+            });
+            count += 1;
+        }
     }
+    profile.recompute_overall_confidence();
     count
 }
 
@@ -1166,20 +1564,23 @@ mod tests {
     fn extra_bucket_dedup() {
         let mut profile = ProfileDocument::new("test");
 
-        // Send the same observation twice.
+        // Send the same observation twice from different sessions.
         let p1 = single_obs_packet("pattern", json!("thinks in systems"));
         let (proposed, _, extra1) = ingest_bridge_packet(&mut profile, &p1, "p1.bridge.json");
         assert_eq!(proposed, 1);
         assert_eq!(extra1, vec!["pattern"]);
 
-        let p2 = single_obs_packet("pattern", json!("thinks in systems"));
+        let mut p2 = single_obs_packet("pattern", json!("thinks in systems"));
+        p2.session_ref = "test-session-def".to_string();
         let (proposed2, _, extra2) = ingest_bridge_packet(&mut profile, &p2, "p2.bridge.json");
         assert_eq!(proposed2, 1);
         assert_eq!(extra2, vec!["pattern"]);
 
-        // Still one slot, proposal_count incremented (starts at 0, +1 per dedup).
+        // Still one slot, proposal_count incremented (starts at 1, +1 per dedup).
         assert_eq!(profile.extra["pattern"].len(), 1);
-        assert_eq!(profile.extra["pattern"][0].proposal_count, 1);
+        assert_eq!(profile.extra["pattern"][0].proposal_count, 2);
+        // Weight also hardened on cross-session re-proposal.
+        assert!((profile.extra["pattern"][0].observations[0].weight - 1.2).abs() < 1e-9);
     }
 
     #[test]
@@ -1304,29 +1705,220 @@ mod tests {
         for obs in &profile.identity.reasoning.style.observations {
             assert!((obs.confidence - (0.61 + CORROBORATION_BONUS)).abs() < 1e-9);
         }
+
+        // Idempotent: a second corroboration pass must not stack +0.08 again.
+        let boosted_again = run_corroboration(&mut profile);
+        assert_eq!(boosted_again, 0);
+        for obs in &profile.identity.reasoning.style.observations {
+            assert!((obs.confidence - (0.61 + CORROBORATION_BONUS)).abs() < 1e-9);
+        }
     }
-}
 
-// ── Ingest + passive reinforcement ──────────────────────────────────────────
+    #[test]
+    fn corroboration_preserves_hardened_weight() {
+        let mut profile = ProfileDocument::new("test");
+        let make_packet = |orientation: &str, session: &str| BridgePacket {
+            bridge_format_version: "0.1".to_string(),
+            orientation: orientation.to_string(),
+            session_ref: session.to_string(),
+            timestamp: "2026-04-07T06:00:00+00:00".to_string(),
+            observations: vec![BridgeObservation {
+                field: "working.mode".to_string(),
+                value: json!("sketch-first"),
+                origination: BridgeOrigination::Passive,
+                raw: None,
+            }],
+            ..Default::default()
+        };
 
-/// Ingest a bridge packet and run passive reinforcement.
-///
-/// This is the recommended entry point for the full pipeline: observations are
-/// ingested as usual, then confirmed observations that match newly proposed
-/// values get a weight bump (hardening). Observations that appear across
-/// multiple sessions decay slower over time.
-///
-/// Returns (proposed_count, delta_count, reinforcement_result).
-pub fn ingest_and_reinforce(
-    profile: &mut ProfileDocument,
-    packet: &BridgePacket,
-    filename: &str,
-) -> (
-    usize,
-    usize,
-    crate::models::reinforcement::ReinforcementResult,
-) {
-    let (proposed, deltas, _extra_keys) = ingest_bridge_packet(profile, packet, filename);
-    let r = crate::models::reinforcement::reinforce_after_ingest(profile, None, filename);
-    (proposed, deltas, r)
+        ingest_bridge_packet(&mut profile, &make_packet("local:gemma3:4b", "s1"), "s1");
+        ingest_bridge_packet(&mut profile, &make_packet("local:llama3:8b", "s2"), "s2");
+        for obs in &mut profile.working.mode.observations {
+            obs.status = ObservationStatus::Confirmed;
+            obs.weight = 2.5;
+        }
+
+        run_corroboration(&mut profile);
+        for obs in &profile.working.mode.observations {
+            assert!((obs.weight - 2.5).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn rejected_shell_does_not_shadow_reingested_observation() {
+        let mut profile = ProfileDocument::new("test");
+        let mut p1 = single_obs_packet("moment", json!("noticed a shift"));
+        p1.session_ref = "s1".into();
+        ingest_bridge_packet(&mut profile, &p1, "s1.bridge.json");
+        flip_one_observation(
+            &mut profile,
+            "extra.moment.0",
+            None,
+            ObservationStatus::Rejected,
+        )
+        .unwrap();
+
+        let mut p2 = single_obs_packet("moment", json!("noticed a shift"));
+        p2.session_ref = "s2".into();
+        let (proposed, _, _) = ingest_bridge_packet(&mut profile, &p2, "s2.bridge.json");
+        assert_eq!(proposed, 1);
+        assert_eq!(profile.extra["moment"].len(), 2);
+
+        // Confirming slot 1 works at default index (None -> first Proposed).
+        let (idx, _) = flip_one_observation(
+            &mut profile,
+            "extra.moment.1",
+            None,
+            ObservationStatus::Confirmed,
+        )
+        .unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(
+            profile.extra["moment"][1].observations[0].status,
+            ObservationStatus::Confirmed
+        );
+    }
+
+    #[test]
+    fn ingest_and_update_reinforces_only_same_field_and_updates_weights() {
+        let mut profile = ProfileDocument::new("test");
+        let mut p1 = single_obs_packet("working.mode", json!("sketch-first"));
+        p1.session_ref = "s1".into();
+        ingest_and_update(&mut profile, &p1, "s1.bridge.json", None);
+        flip_one_observation(
+            &mut profile,
+            "working.mode",
+            None,
+            ObservationStatus::Confirmed,
+        )
+        .unwrap();
+
+        // A different field with the same value must NOT reinforce working.mode.
+        let mut p2 = single_obs_packet("signals.phrases", json!("sketch-first"));
+        p2.session_ref = "s2".into();
+        let (_, _, _, r2) = ingest_and_update(&mut profile, &p2, "s2.bridge.json", None);
+        assert_eq!(r2.reinforced, 0);
+        assert!((profile.working.mode.observations[0].weight - 1.0).abs() < 1e-9);
+
+        // Same field in a new session DOES reinforce working.mode.
+        let mut p3 = single_obs_packet("working.mode", json!("sketch-first"));
+        p3.session_ref = "s3".into();
+        let (_, _, _, r3) = ingest_and_update(&mut profile, &p3, "s3.bridge.json", None);
+        assert_eq!(r3.reinforced, 1);
+        assert!((profile.working.mode.observations[0].weight - 1.2).abs() < 1e-9);
+        assert!(profile.meta.overall_confidence > 0.0);
+    }
+
+    #[test]
+    fn resolve_delta_keep_b_rejects_confirmed_a() {
+        let mut profile = ProfileDocument::new("test");
+        let mut p1 = single_obs_packet("working.mode", json!("sketch-first"));
+        p1.session_ref = "s1".into();
+        ingest_bridge_packet(&mut profile, &p1, "s1.bridge.json");
+        flip_one_observation(
+            &mut profile,
+            "working.mode",
+            None,
+            ObservationStatus::Confirmed,
+        )
+        .unwrap();
+
+        let mut p2 = single_obs_packet("working.mode", json!("spec-first"));
+        p2.session_ref = "s2".into();
+        ingest_bridge_packet(&mut profile, &p2, "s2.bridge.json");
+        let delta_id = profile.delta_queue[0].id.clone();
+
+        resolve_delta_conflict(&mut profile, &delta_id, "b").unwrap();
+        assert_eq!(
+            profile.working.mode.observations[0].status,
+            ObservationStatus::Rejected
+        );
+        assert_eq!(
+            profile.working.mode.observations[1].status,
+            ObservationStatus::Confirmed
+        );
+    }
+
+    #[test]
+    fn agent_scoped_curate_proposed_filters_by_orientation() {
+        let mut profile = ProfileDocument::new("test");
+        let mut p1 = single_obs_packet("signals.phrases", json!("from gemma"));
+        p1.orientation = "local:gemma3:4b".into();
+        p1.session_ref = "s1".into();
+        let mut p2 = single_obs_packet("signals.phrases", json!("from claude"));
+        p2.orientation = "claude.sonnet-4-6".into();
+        p2.session_ref = "s2".into();
+
+        ingest_bridge_packet(&mut profile, &p1, "s1");
+        ingest_bridge_packet(&mut profile, &p2, "s2");
+
+        let res = curate_proposed(
+            &mut profile,
+            &CurateFilter {
+                path_prefix: "signals",
+                orientation: Some("claude"),
+                ..Default::default()
+            },
+            CurateAction::Confirm,
+        );
+        assert_eq!(res.observations_updated, 1);
+        assert_eq!(
+            profile.signals.phrases[0].observations[0].status,
+            ObservationStatus::Proposed
+        );
+        assert_eq!(
+            profile.signals.phrases[1].observations[0].status,
+            ObservationStatus::Confirmed
+        );
+    }
+
+    #[test]
+    fn semantic_hints_and_delta_flags_audit_recorded() {
+        use crate::models::bridge::BridgeDeltaFlags;
+        use crate::models::semantic::{SemanticHints, SemanticPair};
+
+        let mut profile = ProfileDocument::new("test");
+        let mut p1 = single_obs_packet("working.mode", json!("sketch-first"));
+        p1.session_ref = "s1".into();
+        ingest_and_update(&mut profile, &p1, "s1.bridge.json", None);
+        flip_one_observation(
+            &mut profile,
+            "working.mode",
+            None,
+            ObservationStatus::Confirmed,
+        )
+        .unwrap();
+
+        // Auto-calibration should be initialized on first confirmed observation.
+        assert!(profile.meta.calibration.is_some());
+
+        let mut hints = SemanticHints::default();
+        hints.equivalences.insert(
+            "working.mode".into(),
+            vec![SemanticPair {
+                canonical: "sketch-first".into(),
+                variant: "prototype-driven".into(),
+            }],
+        );
+        let mut p2 = single_obs_packet("working.mode", json!("prototype-driven"));
+        p2.session_ref = "s2".into();
+        p2.semantic_hints = Some(hints);
+        p2.deltas_flagged = Some(BridgeDeltaFlags {
+            confirm: vec![],
+            revise: vec!["working.pace".into()],
+            deprecate: vec!["signals.phrases.0".into()],
+        });
+
+        let (_, _, _, r2) = ingest_and_update(&mut profile, &p2, "s2.bridge.json", None);
+        assert_eq!(r2.reinforced, 1);
+        assert!((profile.working.mode.observations[0].weight - 1.2).abs() < 1e-9);
+        assert_eq!(
+            profile.bridge_log.processed[1].flagged_revisions,
+            vec!["working.pace"]
+        );
+        assert_eq!(
+            profile.bridge_log.processed[1].flagged_deprecations,
+            vec!["signals.phrases.0"]
+        );
+    }
 }

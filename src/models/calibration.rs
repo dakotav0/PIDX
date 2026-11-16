@@ -102,6 +102,7 @@ impl CalibrationSeed {
         decay.insert("working".into(), 0.0070);
         decay.insert("signal".into(), 0.0200);
         decay.insert("annotation".into(), 0.0);
+        decay.insert("extra".into(), 0.0120);
 
         Self {
             version: 1,
@@ -487,6 +488,20 @@ pub fn derive_calibration(profile: &ProfileDocument) -> CalibrationSeed {
     // Annotations never decay — always λ = 0.0
     decay.insert("annotation".into(), 0.0);
 
+    let extra_stats = {
+        let mut s = FcDerivationStats::new();
+        for fields in profile.extra.values() {
+            for field in fields {
+                s.add_field(field);
+            }
+        }
+        s
+    };
+    decay.insert(
+        "extra".into(),
+        derive_lambda(FieldClass::Extra.lambda(), &extra_stats, 3.0),
+    );
+
     // ── Global parameters ─────────────────────────────────────────────
 
     // Hardening multiplier: how much reinforcement accelerates weight growth.
@@ -540,12 +555,73 @@ pub fn derive_calibration(profile: &ProfileDocument) -> CalibrationSeed {
 
 /// Derive calibration, store it in the profile, and bump the version.
 ///
-/// Convenience wrapper that updates both the profile meta and the
-/// calibration seed's version to track calibration changes.
+/// Preserves any existing per-domain overrides and monotonically increments
+/// the calibration seed version when updating an existing seed.
 pub fn derive_and_store_calibration(profile: &mut ProfileDocument) {
-    let seed = derive_calibration(profile);
+    let mut seed = derive_calibration(profile);
+    if let Some(prev) = &profile.meta.calibration {
+        seed.version = prev.version + 1;
+        seed.domains = prev.domains.clone();
+    }
     profile.meta.calibration = Some(seed);
     profile.meta.bump_version();
+}
+
+fn has_confirmed_observations(profile: &ProfileDocument) -> bool {
+    let slices = [
+        profile.identity.core.as_slice(),
+        profile.domains.as_slice(),
+        profile.values.as_slice(),
+        profile.signals.phrases.as_slice(),
+        profile.signals.avoidances.as_slice(),
+        profile.signals.rhythms.as_slice(),
+        profile.signals.framings.as_slice(),
+    ];
+    let scalars = [
+        &profile.identity.reasoning.style,
+        &profile.identity.reasoning.pattern,
+        &profile.identity.reasoning.intake,
+        &profile.identity.reasoning.stance,
+        &profile.working.mode,
+        &profile.working.pace,
+        &profile.working.feedback,
+        &profile.working.pattern,
+    ];
+    slices
+        .into_iter()
+        .flatten()
+        .chain(scalars)
+        .chain(profile.extra.values().flatten())
+        .any(|f| {
+            f.observations
+                .iter()
+                .any(|o| o.status == ObservationStatus::Confirmed)
+        })
+}
+
+/// Refresh calibration weights and decay rates on the profile.
+///
+/// Auto-initializes `profile.meta.calibration` once the profile has at least
+/// one confirmed observation, and updates derived parameters on subsequent
+/// changes while preserving any explicit per-domain overrides.
+pub fn refresh_calibration(profile: &mut ProfileDocument) {
+    if profile.meta.calibration.is_none() && !has_confirmed_observations(profile) {
+        return;
+    }
+    let mut seed = derive_calibration(profile);
+    if let Some(prev) = &profile.meta.calibration {
+        // Only bump version if derived values meaningfully changed.
+        let changed = (seed.hardening_multiplier - prev.hardening_multiplier).abs() > 1e-6
+            || (seed.max_weight - prev.max_weight).abs() > 1e-6
+            || (seed.review_threshold - prev.review_threshold).abs() > 1e-6
+            || seed.decay != prev.decay;
+        if !changed {
+            return;
+        }
+        seed.version = prev.version + 1;
+        seed.domains = prev.domains.clone();
+    }
+    profile.meta.calibration = Some(seed);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -600,5 +676,19 @@ mod tests {
         let parsed: CalibrationSeed = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(seed.version, parsed.version);
         assert!((parsed.hardening_multiplier - 1.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn derive_and_refresh_preserve_domain_overrides() {
+        let mut profile = ProfileDocument::new("test");
+        let mut seed = CalibrationSeed::default_seed();
+        calibrate_domain(&mut seed, "signal", Some(0.005), None, None, None);
+        let v_before = seed.version;
+        profile.meta.calibration = Some(seed);
+
+        derive_and_store_calibration(&mut profile);
+        let stored = profile.meta.calibration.as_ref().unwrap();
+        assert_eq!(stored.version, v_before + 1);
+        assert!((stored.lambda_for(FieldClass::Signal) - 0.005).abs() < 1e-9);
     }
 }

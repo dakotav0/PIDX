@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::confidence::Origination;
+use super::semantic::SemanticHints;
 
 // ── BridgeOrigination ─────────────────────────────────────────────────────────
 
@@ -195,6 +196,10 @@ pub struct BridgePacket {
     /// Relational metadata about a profile pairing; stored as an annotation.
     #[serde(default)]
     pub dyadic_notes: Option<BridgeDyadicNotes>,
+
+    /// Optional per-field semantic equivalence hints for reinforcement matching.
+    #[serde(default)]
+    pub semantic_hints: Option<SemanticHints>,
 }
 
 impl BridgePacket {

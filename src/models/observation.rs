@@ -167,7 +167,7 @@ impl Observation {
 /// Multiple observations can exist for the same field (e.g. the same trait
 /// observed in different sessions). Methods here operate over the collection
 /// to surface the current active value or detect conflicts.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ObservationField {
     pub observations: Vec<Observation>,
     /// How many times this specific value has been proposed across all bridge packets.
@@ -176,6 +176,15 @@ pub struct ObservationField {
     /// signal: high repetition → higher salience, shown as "(×N)" in status output.
     #[serde(default = "default_proposal_count", skip_serializing_if = "is_one")]
     pub proposal_count: u32,
+}
+
+impl Default for ObservationField {
+    fn default() -> Self {
+        Self {
+            observations: Vec::new(),
+            proposal_count: default_proposal_count(),
+        }
+    }
 }
 
 fn default_proposal_count() -> u32 {

@@ -30,8 +30,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use pidx::{
-    confirm_all_proposed, ingest_bridge_packet, reject_all_proposed, render_tier_output,
-    resolve_field_mut, run_corroboration, run_decay_pass, ProfileStore,
+    clear_queues, curate_proposed, flip_one_observation, ingest_and_update, process_review_item,
+    render_tier_output, resolve_delta_conflict, resolve_field_mut, run_decay_pass,
+    validate_bridge_timestamp, CurateAction, CurateFilter, ProfileStore,
 };
 
 // ── Tool input structs ────────────────────────────────────────────────────────
@@ -83,7 +84,7 @@ pub struct PidxCompactTool {
 /// List observations with filters — the read surface for the review loop.
 #[macros::mcp_tool(
     name = "pidx_list_observations",
-    description = "List observations with full dot-paths, filterable by status (defaults to proposed), path prefix, and value term. The read surface for the propose→validate→review→act loop."
+    description = "List observations with full dot-paths, obs_index, weight, and effective_confidence, filterable by status (defaults to proposed), path prefix, value term, orientation, and session_ref. The read surface for the propose→validate→review→act loop."
 )]
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PidxListObservationsTool {
@@ -99,6 +100,12 @@ pub struct PidxListObservationsTool {
     /// Only rows whose value contains this substring (case-insensitive).
     #[serde(default)]
     pub term: Option<String>,
+    /// Only rows whose source orientation contains this substring (case-insensitive).
+    #[serde(default)]
+    pub orientation: Option<String>,
+    /// Only rows with this exact session_ref.
+    #[serde(default)]
+    pub session_ref: Option<String>,
     /// Cap on returned rows. 0 (default) = no cap.
     #[serde(default)]
     pub limit: u64,
@@ -133,7 +140,7 @@ pub struct PidxIngestTool {
 /// Confirm a proposed observation.
 #[macros::mcp_tool(
     name = "pidx_confirm",
-    description = "Flip a proposed observation to confirmed status. Use pidx_status to find field paths and observation indexes."
+    description = "Flip a proposed observation to confirmed status. When index is omitted, automatically confirms the first Proposed observation in that field. Use pidx_list_observations or pidx_status to find field paths and obs_index."
 )]
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PidxConfirmTool {
@@ -141,14 +148,15 @@ pub struct PidxConfirmTool {
     pub user_id: String,
     /// Dot-path to the field (e.g. `working.mode`, `identity.reasoning.style`)
     pub field: String,
-    /// Zero-based observation index within that field
-    pub index: u64,
+    /// Zero-based observation index within that field (defaults to first Proposed if omitted)
+    #[serde(default)]
+    pub index: Option<u64>,
 }
 
 /// Reject a proposed observation.
 #[macros::mcp_tool(
     name = "pidx_reject",
-    description = "Reject a proposed observation, removing it from active consideration. The observation is marked rejected but not deleted, preserving audit history."
+    description = "Reject a proposed observation, removing it from active consideration. When index is omitted, automatically rejects the first Proposed observation in that field. The observation is marked rejected but not deleted, preserving audit history."
 )]
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PidxRejectTool {
@@ -156,14 +164,15 @@ pub struct PidxRejectTool {
     pub user_id: String,
     /// Dot-path to the field
     pub field: String,
-    /// Zero-based observation index
-    pub index: u64,
+    /// Zero-based observation index (defaults to first Proposed if omitted)
+    #[serde(default)]
+    pub index: Option<u64>,
 }
 
 /// Bulk-confirm all proposed observations under a field prefix.
 #[macros::mcp_tool(
     name = "pidx_confirm_all",
-    description = "Confirm all proposed observations under a dot-path prefix (e.g. `identity.core`, `signals`, `working`). Returns the count and list of fields updated."
+    description = "Confirm all proposed observations under a dot-path prefix (e.g. `identity.core`, `signals`, `working`, or empty string for all), optionally filtered by source orientation, session_ref, or min_confidence. Updates weights and overall confidence."
 )]
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PidxConfirmAllTool {
@@ -171,12 +180,21 @@ pub struct PidxConfirmAllTool {
     pub user_id: String,
     /// Dot-path prefix to confirm under (e.g. `identity.core`, `working`)
     pub field_prefix: String,
+    /// Optional source orientation substring filter (e.g. `claude`, `ada`)
+    #[serde(default)]
+    pub orientation: Option<String>,
+    /// Optional exact session_ref filter
+    #[serde(default)]
+    pub session_ref: Option<String>,
+    /// Optional minimum base confidence filter
+    #[serde(default)]
+    pub min_confidence: Option<f64>,
 }
 
 /// Bulk-reject all proposed observations under a field prefix.
 #[macros::mcp_tool(
     name = "pidx_reject_all",
-    description = "Reject all proposed observations under a dot-path prefix. Returns the count and list of fields updated."
+    description = "Reject all proposed observations under a dot-path prefix, optionally filtered by source orientation or session_ref. Returns the count and list of fields updated."
 )]
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PidxRejectAllTool {
@@ -184,6 +202,12 @@ pub struct PidxRejectAllTool {
     pub user_id: String,
     /// Dot-path prefix to reject under
     pub field_prefix: String,
+    /// Optional source orientation substring filter
+    #[serde(default)]
+    pub orientation: Option<String>,
+    /// Optional exact session_ref filter
+    #[serde(default)]
+    pub session_ref: Option<String>,
 }
 
 /// Clear specific pending queues or unconfirmed observations.
@@ -297,12 +321,19 @@ pub struct PidxDecayTool {
 /// Scan a mailbox directory for new bridge packets and auto-ingest them.
 #[macros::mcp_tool(
     name = "pidx_mailbox_scan",
-    description = "Scan a directory for new .bridge.json observation packets and auto-ingest each one. After successful ingestion the file is moved to a processed/ subdirectory within the scanned directory. Returns per-file results. Defaults to ~/Library/Application Support/pidx/mailbox/incoming."
+    description = "Scan a directory for new .bridge.json observation packets and auto-ingest matching ones. Optionally filter by user_id (target_profile) and/or source orientation so agents only ingest their own queue. Processed files move to processed/ subdir."
 )]
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PidxMailboxScanTool {
-    /// Directory to scan. Defaults to ~/Library/Application Support/pidx/mailbox.
+    /// Directory to scan. Defaults to ~/Library/Application Support/pidx/mailbox/incoming (or mailbox/).
+    #[serde(default)]
     pub directory: Option<String>,
+    /// Optional profile ID filter: only ingest packets whose target_profile matches (or use as fallback when absent).
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// Optional orientation substring filter: only ingest packets whose effective orientation matches.
+    #[serde(default)]
+    pub orientation: Option<String>,
 }
 
 /// Get the PIDX-type derived from a user's calibration seed.
@@ -325,6 +356,34 @@ pub struct PidxTypeTool {
 pub struct PidxCalibrateDeriveTool {
     /// User ID (e.g. `dakota`)
     pub user_id: String,
+}
+
+/// Set or reset a domain-level calibration override on a user's profile.
+#[macros::mcp_tool(
+    name = "pidx_calibrate_set",
+    description = "Set or reset per-domain calibration weights/decay parameters (decay, hardening_multiplier, max_weight, review_threshold) on a user's profile."
+)]
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PidxCalibrateSetTool {
+    /// User ID (e.g. `dakota`)
+    pub user_id: String,
+    /// Domain/field class key (`identity`, `value`, `register`, `domain`, `working`, `signal`, `extra`)
+    pub domain: String,
+    /// Override decay rate (lambda)
+    #[serde(default)]
+    pub decay: Option<f64>,
+    /// Override hardening multiplier
+    #[serde(default)]
+    pub hardening_multiplier: Option<f64>,
+    /// Override max weight cap
+    #[serde(default)]
+    pub max_weight: Option<f64>,
+    /// Override review threshold
+    #[serde(default)]
+    pub review_threshold: Option<f64>,
+    /// When true, reset this domain override back to inheritance
+    #[serde(default)]
+    pub reset: Option<bool>,
 }
 
 // Register all tools — generates `PidxTools` enum + `PidxTools::tools()` vec
@@ -353,6 +412,7 @@ tool_box!(
         PidxDecayTool,
         PidxTypeTool,
         PidxCalibrateDeriveTool,
+        PidxCalibrateSetTool,
     ]
 );
 
@@ -419,6 +479,7 @@ impl ServerHandler for PidxHandler {
             PidxTools::PidxDecayTool(t) => self.handle_decay(t).await,
             PidxTools::PidxTypeTool(t) => self.handle_type(t).await,
             PidxTools::PidxCalibrateDeriveTool(t) => self.handle_calibrate_derive(t).await,
+            PidxTools::PidxCalibrateSetTool(t) => self.handle_calibrate_set(t).await,
         }
     }
 }
@@ -553,7 +614,7 @@ impl PidxHandler {
 
         for (base, slice) in list_fields {
             for (i, f) in slice.iter().enumerate() {
-                if f.observations.is_empty() {
+                if !f.has_live() {
                     continue;
                 }
                 let c = f
@@ -571,17 +632,31 @@ impl PidxHandler {
                     .iter()
                     .filter(|o| o.status == ObservationStatus::Delta)
                     .count();
-                summaries.push(serde_json::json!({
+                let proposed_indices: Vec<usize> = f
+                    .observations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.status == ObservationStatus::Proposed)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let mut entry = serde_json::json!({
                     "path": format!("{base}.{i}"),
                     "confirmed": c, "proposed": p, "delta": d
-                }));
+                });
+                if f.proposal_count > 1 {
+                    entry["proposal_count"] = serde_json::json!(f.proposal_count);
+                }
+                if !proposed_indices.is_empty() {
+                    entry["proposed_indices"] = serde_json::json!(proposed_indices);
+                }
+                summaries.push(entry);
             }
         }
 
         // Extra bucket
         for (key, fields) in &profile.extra {
             for (i, f) in fields.iter().enumerate() {
-                if f.observations.is_empty() {
+                if !f.has_live() {
                     continue;
                 }
                 let c = f
@@ -599,10 +674,24 @@ impl PidxHandler {
                     .iter()
                     .filter(|o| o.status == ObservationStatus::Delta)
                     .count();
-                summaries.push(serde_json::json!({
+                let proposed_indices: Vec<usize> = f
+                    .observations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.status == ObservationStatus::Proposed)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let mut entry = serde_json::json!({
                     "path": format!("extra.{key}.{i}"),
                     "confirmed": c, "proposed": p, "delta": d
-                }));
+                });
+                if f.proposal_count > 1 {
+                    entry["proposal_count"] = serde_json::json!(f.proposal_count);
+                }
+                if !proposed_indices.is_empty() {
+                    entry["proposed_indices"] = serde_json::json!(proposed_indices);
+                }
+                summaries.push(entry);
             }
         }
 
@@ -663,6 +752,8 @@ impl PidxHandler {
             status,
             path_prefix: t.path.clone(),
             term: t.term.clone(),
+            orientation: t.orientation.clone(),
+            session_ref: t.session_ref.clone(),
             limit: (t.limit > 0).then_some(t.limit as usize),
         };
         let rows = list_observations(&profile, &q);
@@ -692,6 +783,8 @@ impl PidxHandler {
         let packet: BridgePacket = serde_json::from_str(&raw)
             .map_err(|e| tool_err(format!("invalid bridge packet: {}", e)))?;
 
+        validate_bridge_timestamp(&packet).map_err(tool_err)?;
+
         // Resolve user_id: explicit arg takes precedence, then packet's target_profile.
         let user_id = t
             .user_id
@@ -706,16 +799,25 @@ impl PidxHandler {
             .unwrap_or("unknown.bridge.json");
 
         let mut profile = self.store.load_or_create(&user_id).map_err(tool_err)?;
-        let (proposed, deltas, extra_keys) = ingest_bridge_packet(&mut profile, &packet, filename);
-        run_corroboration(&mut profile);
+        let (proposed, deltas, extra_keys, reinforcement) =
+            ingest_and_update(&mut profile, &packet, filename, None);
         self.store.save(&mut profile).map_err(tool_err)?;
 
-        info!(user_id = %user_id, proposed, deltas, ?extra_keys, "pidx_ingest");
+        info!(
+            user_id = %user_id,
+            proposed,
+            deltas,
+            reinforced = reinforcement.reinforced,
+            ?extra_keys,
+            "pidx_ingest"
+        );
         json_text(&serde_json::json!({
             "ok": true,
             "user_id": user_id,
             "observations_proposed": proposed,
             "deltas_flagged": deltas,
+            "reinforced": reinforcement.reinforced,
+            "overall_confidence": profile.meta.overall_confidence,
             "extra_fields": extra_keys,
         }))
     }
@@ -724,25 +826,22 @@ impl PidxHandler {
         use pidx::models::observation::ObservationStatus;
 
         let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
-
-        let idx = t.index as usize;
-        let obs = resolve_obs_mut(&mut profile, &t.field, idx).map_err(tool_err)?;
-        if obs.status != ObservationStatus::Proposed {
-            return Err(tool_err(format!(
-                "observation is {:?}, not Proposed",
-                obs.status
-            )));
-        }
-        let val = format!("{:?}", obs.value);
-        obs.status = ObservationStatus::Confirmed;
+        let (idx, val) = flip_one_observation(
+            &mut profile,
+            &t.field,
+            t.index.map(|i| i as usize),
+            ObservationStatus::Confirmed,
+        )
+        .map_err(tool_err)?;
 
         self.store.save(&mut profile).map_err(tool_err)?;
-        info!(user_id = %t.user_id, field = %t.field, index = t.index, "pidx_confirm");
+        info!(user_id = %t.user_id, field = %t.field, index = idx, "pidx_confirm");
         json_text(&serde_json::json!({
             "ok": true,
             "field": t.field,
-            "index": t.index,
+            "index": idx,
             "value": val,
+            "overall_confidence": profile.meta.overall_confidence,
         }))
     }
 
@@ -750,46 +849,61 @@ impl PidxHandler {
         use pidx::models::observation::ObservationStatus;
 
         let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
-
-        let idx = t.index as usize;
-        let obs = resolve_obs_mut(&mut profile, &t.field, idx).map_err(tool_err)?;
-        if obs.status != ObservationStatus::Proposed {
-            return Err(tool_err(format!(
-                "observation is {:?}, not Proposed",
-                obs.status
-            )));
-        }
-        obs.status = ObservationStatus::Rejected;
+        let (idx, _) = flip_one_observation(
+            &mut profile,
+            &t.field,
+            t.index.map(|i| i as usize),
+            ObservationStatus::Rejected,
+        )
+        .map_err(tool_err)?;
 
         self.store.save(&mut profile).map_err(tool_err)?;
-        warn!(user_id = %t.user_id, field = %t.field, index = t.index, "pidx_reject");
+        warn!(user_id = %t.user_id, field = %t.field, index = idx, "pidx_reject");
         json_text(&serde_json::json!({
             "ok": true,
             "field": t.field,
-            "index": t.index,
+            "index": idx,
         }))
     }
 
     async fn handle_confirm_all(&self, t: PidxConfirmAllTool) -> ToolResult {
         let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
-        let confirmed = confirm_all_proposed(&mut profile, &t.field_prefix);
-        let count = confirmed.len();
+        let res = curate_proposed(
+            &mut profile,
+            &CurateFilter {
+                path_prefix: &t.field_prefix,
+                orientation: t.orientation.as_deref(),
+                session_ref: t.session_ref.as_deref(),
+                min_confidence: t.min_confidence,
+            },
+            CurateAction::Confirm,
+        );
+        let count = res.observations_updated;
         if count > 0 {
-            profile.recompute_overall_confidence();
             self.store.save(&mut profile).map_err(tool_err)?;
         }
         info!(user_id = %t.user_id, prefix = %t.field_prefix, count, "pidx_confirm_all");
         json_text(&serde_json::json!({
             "ok": true,
             "confirmed_count": count,
-            "fields": confirmed,
+            "fields": res.fields,
+            "overall_confidence": profile.meta.overall_confidence,
         }))
     }
 
     async fn handle_reject_all(&self, t: PidxRejectAllTool) -> ToolResult {
         let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
-        let rejected = reject_all_proposed(&mut profile, &t.field_prefix);
-        let count = rejected.len();
+        let res = curate_proposed(
+            &mut profile,
+            &CurateFilter {
+                path_prefix: &t.field_prefix,
+                orientation: t.orientation.as_deref(),
+                session_ref: t.session_ref.as_deref(),
+                min_confidence: None,
+            },
+            CurateAction::Reject,
+        );
+        let count = res.observations_updated;
         if count > 0 {
             self.store.save(&mut profile).map_err(tool_err)?;
         }
@@ -797,27 +911,13 @@ impl PidxHandler {
         json_text(&serde_json::json!({
             "ok": true,
             "rejected_count": count,
-            "fields": rejected,
+            "fields": res.fields,
         }))
     }
 
     async fn handle_clear(&self, t: PidxClearTool) -> ToolResult {
         let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
-        let mut cleared_count = 0;
-
-        if t.target == "deltas" || t.target == "all" {
-            cleared_count += profile.delta_queue.len();
-            profile.delta_queue.clear();
-        }
-        if t.target == "reviews" || t.target == "all" {
-            cleared_count += profile.review_queue.len();
-            profile.review_queue.clear();
-        }
-        if t.target == "proposed" || t.target == "all" {
-            let matching = reject_all_proposed(&mut profile, "");
-            cleared_count += matching.len();
-        }
-
+        let cleared_count = clear_queues(&mut profile, &t.target).map_err(tool_err)?;
         if cleared_count > 0 {
             self.store.save(&mut profile).map_err(tool_err)?;
         }
@@ -858,61 +958,10 @@ impl PidxHandler {
     }
 
     async fn handle_delta_resolve(&self, t: PidxDeltaResolveTool) -> ToolResult {
-        use pidx::models::observation::ObservationStatus;
-
-        if t.keep != "a" && t.keep != "b" {
-            return Err(tool_err("keep must be \"a\" or \"b\""));
-        }
-
         let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
+        let field_path =
+            resolve_delta_conflict(&mut profile, &t.delta_id, &t.keep).map_err(tool_err)?;
 
-        // Borrow-split: collect what we need, release immutable borrow.
-        let found = profile
-            .delta_queue
-            .iter()
-            .find(|d| d.id == t.delta_id && !d.resolved)
-            .map(|d| {
-                (
-                    d.field.clone(),
-                    d.a.source.session_ref.clone(),
-                    d.b.source.session_ref.clone(),
-                )
-            });
-
-        let (field_path, session_a, session_b) = found.ok_or_else(|| {
-            tool_err(format!(
-                "delta '{}' not found or already resolved",
-                t.delta_id
-            ))
-        })?;
-
-        let (keep_session, reject_session) = if t.keep == "a" {
-            (session_a, session_b)
-        } else {
-            (session_b, session_a)
-        };
-
-        // Mark the delta resolved.
-        if let Some(d) = profile.delta_queue.iter_mut().find(|d| d.id == t.delta_id) {
-            d.resolved = true;
-        }
-
-        // Flip observation statuses in the actual field.
-        if let Some(field) = resolve_field_mut(&mut profile, &field_path) {
-            for obs in field
-                .observations
-                .iter_mut()
-                .filter(|o| o.status == ObservationStatus::Delta)
-            {
-                if obs.source.session_ref == keep_session {
-                    obs.status = ObservationStatus::Confirmed;
-                } else if obs.source.session_ref == reject_session {
-                    obs.status = ObservationStatus::Rejected;
-                }
-            }
-        }
-
-        profile.recompute_overall_confidence();
         self.store.save(&mut profile).map_err(tool_err)?;
         info!(user_id = %t.user_id, delta_id = %t.delta_id, keep = %t.keep, "pidx_delta_resolve");
         json_text(&serde_json::json!({
@@ -920,6 +969,7 @@ impl PidxHandler {
             "delta_id": t.delta_id,
             "kept": t.keep,
             "field": field_path,
+            "overall_confidence": profile.meta.overall_confidence,
         }))
     }
 
@@ -944,52 +994,9 @@ impl PidxHandler {
     }
 
     async fn handle_review_process(&self, t: PidxReviewProcessTool) -> ToolResult {
-        use pidx::models::observation::ObservationStatus;
-
-        if t.action != "solidify" && t.action != "discard" {
-            return Err(tool_err("action must be \"solidify\" or \"discard\""));
-        }
-
         let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
-
-        // Borrow-split: collect field + index, release borrow.
-        let found = profile
-            .review_queue
-            .iter()
-            .find(|r| r.id == t.review_id && !r.resolved)
-            .map(|r| (r.field.clone(), r.observation_index));
-
-        let (field_path, obs_idx) = found.ok_or_else(|| {
-            tool_err(format!(
-                "review item '{}' not found or already resolved",
-                t.review_id
-            ))
-        })?;
-
-        // Mark resolved.
-        if let Some(r) = profile
-            .review_queue
-            .iter_mut()
-            .find(|r| r.id == t.review_id)
-        {
-            r.resolved = true;
-        }
-
-        // Apply action to the observation.
-        if let Some(field) = resolve_field_mut(&mut profile, &field_path) {
-            if let Some(obs) = field.observations.get_mut(obs_idx) {
-                match t.action.as_str() {
-                    "solidify" => {
-                        obs.decay_exempt = true;
-                        obs.status = ObservationStatus::Confirmed;
-                    }
-                    "discard" => {
-                        obs.status = ObservationStatus::Archived;
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let (field_path, obs_idx, _) =
+            process_review_item(&mut profile, &t.review_id, &t.action).map_err(tool_err)?;
 
         self.store.save(&mut profile).map_err(tool_err)?;
         info!(user_id = %t.user_id, review_id = %t.review_id, action = %t.action, "pidx_review_process");
@@ -999,6 +1006,7 @@ impl PidxHandler {
             "action": t.action,
             "field": field_path,
             "index": obs_idx,
+            "overall_confidence": profile.meta.overall_confidence,
         }))
     }
 
@@ -1040,26 +1048,29 @@ impl PidxHandler {
         profile_a.recompute_overall_confidence();
         profile_b.recompute_overall_confidence();
 
+        let cal_a = profile_a.meta.calibration.as_ref();
+        let cal_b = profile_b.meta.calibration.as_ref();
+
         // Register diff
         let reg_a = &profile_a.comm;
         let reg_b = &profile_b.comm;
         let register_diff = serde_json::json!([
-            { "metric": "formality",   "a": reg_a.formality.score(None),   "b": reg_b.formality.score(None) },
-            { "metric": "directness",  "a": reg_a.directness.score(None),  "b": reg_b.directness.score(None) },
-            { "metric": "hedging",     "a": reg_a.hedging.score(None),     "b": reg_b.hedging.score(None) },
-            { "metric": "humor",       "a": reg_a.humor.score(None),       "b": reg_b.humor.score(None) },
-            { "metric": "abstraction", "a": reg_a.abstraction.score(None), "b": reg_b.abstraction.score(None) },
-            { "metric": "affect",      "a": reg_a.affect.score(None),      "b": reg_b.affect.score(None) },
+            { "metric": "formality",   "a": reg_a.formality.score_with_calibration(None, cal_a),   "b": reg_b.formality.score_with_calibration(None, cal_b) },
+            { "metric": "directness",  "a": reg_a.directness.score_with_calibration(None, cal_a),  "b": reg_b.directness.score_with_calibration(None, cal_b) },
+            { "metric": "hedging",     "a": reg_a.hedging.score_with_calibration(None, cal_a),     "b": reg_b.hedging.score_with_calibration(None, cal_b) },
+            { "metric": "humor",       "a": reg_a.humor.score_with_calibration(None, cal_a),       "b": reg_b.humor.score_with_calibration(None, cal_b) },
+            { "metric": "abstraction", "a": reg_a.abstraction.score_with_calibration(None, cal_a), "b": reg_b.abstraction.score_with_calibration(None, cal_b) },
+            { "metric": "affect",      "a": reg_a.affect.score_with_calibration(None, cal_a),      "b": reg_b.affect.score_with_calibration(None, cal_b) },
         ]);
 
         // Working diff
         let working_diff = serde_json::json!({
-            "mode_a":     active_text(&profile_a.working.mode),
-            "mode_b":     active_text(&profile_b.working.mode),
-            "pace_a":     active_text(&profile_a.working.pace),
-            "pace_b":     active_text(&profile_b.working.pace),
-            "feedback_a": active_text(&profile_a.working.feedback),
-            "feedback_b": active_text(&profile_b.working.feedback),
+            "mode_a":     active_text(&profile_a.working.mode, cal_a),
+            "mode_b":     active_text(&profile_b.working.mode, cal_b),
+            "pace_a":     active_text(&profile_a.working.pace, cal_a),
+            "pace_b":     active_text(&profile_b.working.pace, cal_b),
+            "feedback_a": active_text(&profile_a.working.feedback, cal_a),
+            "feedback_b": active_text(&profile_b.working.feedback, cal_b),
         });
 
         // Core identity — surface confirmed text observations
@@ -1101,10 +1112,11 @@ impl PidxHandler {
 
     async fn handle_decay(&self, t: PidxDecayTool) -> ToolResult {
         let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
-        let threshold = t.threshold.unwrap_or(0.30);
+        let prev_conf = profile.meta.overall_confidence;
+        let threshold = t.threshold.unwrap_or(profile.meta.cleanup_policy.threshold);
         let newly_flagged = run_decay_pass(&mut profile, threshold);
         let pending = profile.review_queue.iter().filter(|r| !r.resolved).count();
-        if newly_flagged > 0 {
+        if newly_flagged > 0 || (profile.meta.overall_confidence - prev_conf).abs() > 1e-9 {
             self.store.save(&mut profile).map_err(tool_err)?;
         }
         info!(user_id = %t.user_id, threshold, newly_flagged, "pidx_decay");
@@ -1113,6 +1125,7 @@ impl PidxHandler {
             "newly_flagged": newly_flagged,
             "review_queue_pending": pending,
             "threshold": threshold,
+            "overall_confidence": profile.meta.overall_confidence,
         }))
     }
 
@@ -1176,6 +1189,49 @@ impl PidxHandler {
         }))
     }
 
+    async fn handle_calibrate_set(&self, t: PidxCalibrateSetTool) -> ToolResult {
+        use pidx::models::calibration::{
+            calibrate_domain, get_or_create_calibration, reset_domain,
+        };
+        use pidx::models::pidx_type::PidxType;
+
+        let mut profile = self.store.load_or_create(&t.user_id).map_err(tool_err)?;
+        let mut seed = profile
+            .meta
+            .calibration
+            .clone()
+            .unwrap_or_else(get_or_create_calibration);
+
+        if t.reset.unwrap_or(false) {
+            reset_domain(&mut seed, &t.domain);
+        } else {
+            calibrate_domain(
+                &mut seed,
+                &t.domain,
+                t.decay,
+                t.hardening_multiplier,
+                t.max_weight,
+                t.review_threshold,
+            );
+        }
+
+        let pt = PidxType::from_calibration(&seed);
+        profile.meta.calibration = Some(seed);
+        profile.meta.bump_version();
+        profile.recompute_overall_confidence();
+        self.store.save(&mut profile).map_err(tool_err)?;
+
+        info!(user_id = %t.user_id, domain = %t.domain, "pidx_calibrate_set");
+        json_text(&serde_json::json!({
+            "ok": true,
+            "user_id": t.user_id,
+            "domain": t.domain,
+            "calibration_version": pt.calibration_version,
+            "overall_confidence": profile.meta.overall_confidence,
+            "summary": pt.summary(),
+        }))
+    }
+
     async fn handle_mailbox_scan(&self, t: PidxMailboxScanTool) -> ToolResult {
         use pidx::models::bridge::BridgePacket;
         use std::path::PathBuf;
@@ -1187,8 +1243,13 @@ impl PidxHandler {
             }
             Some(ref d) => PathBuf::from(d),
             None => {
-                let home = std::env::var("HOME").unwrap_or_default();
-                PathBuf::from(home).join("Library/Application Support/pidx/mailbox/incoming")
+                let default_base = ProfileStore::default_mailbox_dir();
+                let incoming = default_base.join("incoming");
+                if incoming.exists() {
+                    incoming
+                } else {
+                    default_base
+                }
             }
         };
 
@@ -1223,6 +1284,7 @@ impl PidxHandler {
             }));
         }
 
+        let orient_filter = t.orientation.as_ref().map(|s| s.trim().to_lowercase());
         let mut results: Vec<serde_json::Value> = Vec::new();
 
         for bfile in &bridge_files {
@@ -1248,13 +1310,34 @@ impl PidxHandler {
                 }
             };
 
-            let user_id = match packet.target_profile.as_deref() {
+            let user_id = match packet.target_profile.as_deref().or(t.user_id.as_deref()) {
                 Some(uid) => uid.to_string(),
                 None => {
                     results.push(serde_json::json!({ "file": filename, "ok": false, "error": "no target_profile in packet" }));
                     continue;
                 }
             };
+
+            // Agent-scoped queue filtering: skip packets not matching requested user_id/orientation.
+            if let Some(ref req_uid) = t.user_id {
+                if user_id != *req_uid {
+                    continue;
+                }
+            }
+            if let Some(ref req_orient) = orient_filter {
+                if !packet
+                    .effective_orientation()
+                    .to_lowercase()
+                    .contains(req_orient)
+                {
+                    continue;
+                }
+            }
+
+            if let Err(e) = validate_bridge_timestamp(&packet) {
+                results.push(serde_json::json!({ "file": filename, "ok": false, "error": e }));
+                continue;
+            }
 
             let mut profile = match self.store.load_or_create(&user_id) {
                 Ok(p) => p,
@@ -1264,9 +1347,8 @@ impl PidxHandler {
                 }
             };
 
-            let (proposed, deltas, extra_keys) =
-                ingest_bridge_packet(&mut profile, &packet, &filename);
-            run_corroboration(&mut profile);
+            let (proposed, deltas, extra_keys, reinforcement) =
+                ingest_and_update(&mut profile, &packet, &filename, None);
 
             if let Err(e) = self.store.save(&mut profile) {
                 results.push(serde_json::json!({ "file": filename, "ok": false, "error": format!("save error: {e}") }));
@@ -1276,13 +1358,23 @@ impl PidxHandler {
             let dest = processed_dir.join(&filename);
             let move_warn = std::fs::rename(bfile, &dest).err().map(|e| e.to_string());
 
-            info!(user_id = %user_id, file = %filename, proposed, deltas, ?extra_keys, "pidx_mailbox_scan");
+            info!(
+                user_id = %user_id,
+                file = %filename,
+                proposed,
+                deltas,
+                reinforced = reinforcement.reinforced,
+                ?extra_keys,
+                "pidx_mailbox_scan"
+            );
             let mut entry = serde_json::json!({
                 "file": filename,
                 "ok": true,
                 "user_id": user_id,
                 "proposed": proposed,
                 "deltas": deltas,
+                "reinforced": reinforcement.reinforced,
+                "overall_confidence": profile.meta.overall_confidence,
                 "extra_fields": extra_keys,
             });
             if let Some(w) = move_warn {
@@ -1299,30 +1391,153 @@ impl PidxHandler {
     }
 }
 
-// ── Field resolvers (mirrors Tauri commands.rs) ───────────────────────────────
-
-fn resolve_obs_mut<'a>(
-    profile: &'a mut pidx::ProfileDocument,
-    path: &str,
-    index: usize,
-) -> Result<&'a mut pidx::models::observation::Observation, String> {
-    let field =
-        resolve_field_mut(profile, path).ok_or_else(|| format!("unknown field path '{path}'"))?;
-    let len = field.observations.len();
-    field
-        .observations
-        .get_mut(index)
-        .ok_or_else(|| format!("index {index} out of range (field has {len} observations)"))
-}
-
 // ── Diff helpers ──────────────────────────────────────────────────────────────
 
-fn active_text(field: &pidx::models::observation::ObservationField) -> Option<String> {
+fn active_text(
+    field: &pidx::models::observation::ObservationField,
+    cal: Option<&pidx::CalibrationSeed>,
+) -> Option<String> {
     use pidx::models::decay::FieldClass;
     use pidx::models::observation::ObservationValue;
-    field.active(FieldClass::Working, None).map(|v| match v {
+    field.active(FieldClass::Working, cal).map(|v| match v {
         ObservationValue::Text(s) => s.clone(),
         ObservationValue::Domain(d) => d.label.clone(),
         ObservationValue::Number(n) => n.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pidx::models::observation::ObservationStatus;
+
+    fn temp_handler(name: &str) -> (PidxHandler, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pidx_mcp_test_{name}_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handler = PidxHandler {
+            store: ProfileStore::new(&dir),
+        };
+        (handler, dir)
+    }
+
+    #[tokio::test]
+    async fn mcp_delta_resolve_keep_b_rejects_incumbent_a() {
+        let (h, dir) = temp_handler("delta_keep_b");
+        let p1 = dir.join("p1.bridge.json");
+        let p2 = dir.join("p2.bridge.json");
+        std::fs::write(
+            &p1,
+            serde_json::json!({
+                "bridge_version": "0.1",
+                "orientation": "claude.sonnet-4-6",
+                "session_ref": "s1",
+                "timestamp": "2026-04-07T06:00:00+00:00",
+                "observations": [{ "field": "working.mode", "value": "sketch-first", "origination": "passive" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &p2,
+            serde_json::json!({
+                "bridge_version": "0.1",
+                "orientation": "claude.sonnet-4-6",
+                "session_ref": "s2",
+                "timestamp": "2026-04-08T06:00:00+00:00",
+                "observations": [{ "field": "working.mode", "value": "spec-first", "origination": "passive" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        h.handle_ingest(PidxIngestTool {
+            user_id: Some("ada".into()),
+            packet_path: p1.to_string_lossy().into(),
+        })
+        .await
+        .unwrap();
+        h.handle_confirm(PidxConfirmTool {
+            user_id: "ada".into(),
+            field: "working.mode".into(),
+            index: None,
+        })
+        .await
+        .unwrap();
+        h.handle_ingest(PidxIngestTool {
+            user_id: Some("ada".into()),
+            packet_path: p2.to_string_lossy().into(),
+        })
+        .await
+        .unwrap();
+
+        let profile = h.store.load("ada").unwrap().unwrap();
+        let delta_id = profile.delta_queue[0].id.clone();
+
+        h.handle_delta_resolve(PidxDeltaResolveTool {
+            user_id: "ada".into(),
+            delta_id,
+            keep: "b".into(),
+        })
+        .await
+        .unwrap();
+
+        let after = h.store.load("ada").unwrap().unwrap();
+        assert_eq!(
+            after.working.mode.observations[0].status,
+            ObservationStatus::Rejected
+        );
+        assert_eq!(
+            after.working.mode.observations[1].status,
+            ObservationStatus::Confirmed
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_mailbox_scan_filters_by_user_id_and_orientation() {
+        let (h, dir) = temp_handler("mailbox_filter");
+        let mailbox = dir.join("mailbox");
+        std::fs::create_dir_all(&mailbox).unwrap();
+
+        std::fs::write(
+            mailbox.join("ada.bridge.json"),
+            serde_json::json!({
+                "bridge_version": "0.1",
+                "target_profile": "ada",
+                "orientation": "claude.sonnet-4-6",
+                "session_ref": "s1",
+                "timestamp": "2026-04-07T06:00:00+00:00",
+                "observations": [{ "field": "working.mode", "value": "sketch-first", "origination": "passive" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            mailbox.join("naomi.bridge.json"),
+            serde_json::json!({
+                "bridge_version": "0.1",
+                "target_profile": "naomi",
+                "orientation": "local:gemma3:4b",
+                "session_ref": "s2",
+                "timestamp": "2026-04-07T06:00:00+00:00",
+                "observations": [{ "field": "working.mode", "value": "spec-first", "origination": "passive" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        h.handle_mailbox_scan(PidxMailboxScanTool {
+            directory: Some(mailbox.to_string_lossy().into()),
+            user_id: Some("ada".into()),
+            orientation: Some("claude".into()),
+        })
+        .await
+        .unwrap();
+
+        assert!(h.store.load("ada").unwrap().is_some());
+        assert!(h.store.load("naomi").unwrap().is_none());
+        assert!(mailbox.join("naomi.bridge.json").exists());
+        assert!(mailbox.join("processed/ada.bridge.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
