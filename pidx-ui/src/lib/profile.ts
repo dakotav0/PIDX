@@ -31,6 +31,16 @@ export function getFieldObs(profile: ProfileDocument, path: string): Observation
 }
 
 function resolveField(profile: ProfileDocument, path: string): ProfileField | null {
+	if (path.startsWith('extra.')) {
+		const rest = path.slice('extra.'.length);
+		const lastDot = rest.lastIndexOf('.');
+		if (lastDot > 0) {
+			const key = rest.slice(0, lastDot);
+			const idx = Number(rest.slice(lastDot + 1));
+			return profile.extra?.[key]?.[idx] ?? null;
+		}
+		return null;
+	}
 	const parts = path.split('.');
 	switch (parts[0]) {
 		case 'working':

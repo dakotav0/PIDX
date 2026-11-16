@@ -88,7 +88,7 @@
 	<!-- Radar -->
 	<div class="shrink-0 w-[260px]">
 		<RegisterRadar axes={radarAxes} selected={selectedField} onSelect={selectField} />
-		<p class="text-xs text-text-muted text-center mt-1">register</p>
+		<p class="text-xs text-text-muted text-center mt-1">working · reasoning</p>
 		{#if selectedField}
 			<p class="text-xs text-text-muted text-center mt-0.5">click again to deselect</p>
 		{/if}

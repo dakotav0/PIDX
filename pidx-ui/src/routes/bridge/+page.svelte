@@ -11,7 +11,7 @@
 		id: number;
 		field: string;
 		value: string;
-		origination: 'passive' | 'direct';
+		origination: 'passive' | 'active' | 'sync';
 	}
 
 	let rows = $state<ObsRow[]>([{ id: 0, field: '', value: '', origination: 'passive' }]);
@@ -185,7 +185,8 @@
 							class="bg-surface-2 border border-border rounded px-2 py-1.5 text-xs text-text-secondary focus:outline-none focus:border-accent"
 						>
 							<option value="passive">passive</option>
-							<option value="direct">direct</option>
+							<option value="active">active</option>
+							<option value="sync">sync</option>
 						</select>
 						<button
 							type="button"

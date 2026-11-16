@@ -7,6 +7,8 @@
 		listObservations,
 		confirmObservation,
 		rejectObservation,
+		confirmAll,
+		rejectAll,
 		type StatusResult,
 		type ProfileDocument,
 		type ObservationEntry
@@ -31,16 +33,37 @@
 	let reviewLoading = $state(false);
 	let reviewError = $state<string | null>(null);
 	let pending = $state<string[]>([]);
+	let orientationFilter = $state('');
+	let bulkBusy = $state(false);
 
 	async function loadProposed() {
 		reviewLoading = true;
 		reviewError = null;
 		try {
-			proposed = await listObservations(userId, { status: 'proposed' });
+			proposed = await listObservations(userId, {
+				status: 'proposed',
+				orientation: orientationFilter.trim() || undefined
+			});
 		} catch (e) {
 			reviewError = String(e);
 		} finally {
 			reviewLoading = false;
+		}
+	}
+
+	async function curateAll(fn: 'confirm' | 'reject') {
+		if (bulkBusy || proposed.length === 0) return;
+		bulkBusy = true;
+		try {
+			const opts = { orientation: orientationFilter.trim() || undefined };
+			if (fn === 'confirm') {
+				await confirmAll(userId, '', opts);
+			} else {
+				await rejectAll(userId, '', opts);
+			}
+			await Promise.all([loadProposed(), load()]);
+		} finally {
+			bulkBusy = false;
 		}
 	}
 
@@ -140,9 +163,32 @@
 		{:else if activeTab === 'review'}
 			<!-- Review inbox: every proposed observation, one-click confirm/reject -->
 			<div class="mb-4">
-				<h2 class="text-sm font-semibold text-text-secondary mb-2">
-					Proposed observations ({proposed.length})
-				</h2>
+				<div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+					<h2 class="text-sm font-semibold text-text-secondary">
+						Proposed observations ({proposed.length})
+					</h2>
+					<div class="flex items-center gap-2">
+						<input
+							type="text"
+							bind:value={orientationFilter}
+							oninput={() => void loadProposed()}
+							placeholder="filter by source…"
+							class="text-xs bg-surface-2 border border-border rounded px-2 py-1 text-text-primary focus:outline-none focus:border-accent w-44"
+						/>
+						{#if proposed.length > 0}
+							<button
+								class="px-2 py-1 text-xs rounded border border-accent text-accent hover:bg-accent/10 disabled:opacity-40"
+								disabled={bulkBusy}
+								onclick={() => curateAll('confirm')}
+							>Confirm all</button>
+							<button
+								class="px-2 py-1 text-xs rounded border border-error text-error hover:bg-error/10 disabled:opacity-40"
+								disabled={bulkBusy}
+								onclick={() => curateAll('reject')}
+							>Reject all</button>
+						{/if}
+					</div>
+				</div>
 				{#if reviewError}
 					<p class="text-error text-sm">Error: {reviewError}</p>
 				{:else if reviewLoading}
@@ -159,7 +205,7 @@
 										<div class="text-xs text-text-muted font-mono">{entry.path}</div>
 										<p class="text-sm text-text-secondary mt-1">{entry.value}</p>
 										<div class="text-xs text-text-muted mt-1">
-											{Math.round(entry.confidence * 100)}% · {entry.source}
+											{Math.round(entry.effective_confidence * 100)}% eff · w:{entry.weight.toFixed(1)}{entry.proposal_count > 1 ? ` · ×${entry.proposal_count}` : ''} · {entry.source}
 										</div>
 									</div>
 									<div class="flex gap-2 shrink-0">

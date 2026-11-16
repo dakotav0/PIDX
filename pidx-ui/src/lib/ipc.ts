@@ -38,19 +38,32 @@ export interface ObservationEntry {
 	value: string;
 	status: ObservationStatus;
 	source: string;
+	session_ref: string;
 	confidence: number;
+	weight: number;
+	effective_confidence: number;
+	proposal_count: number;
 	updated: string;
 }
 
 export async function listObservations(
 	userId: string,
-	opts?: { status?: string; path?: string; term?: string; limit?: number }
+	opts?: {
+		status?: string;
+		path?: string;
+		term?: string;
+		orientation?: string;
+		sessionRef?: string;
+		limit?: number;
+	}
 ): Promise<ObservationEntry[]> {
 	return invoke('list_observations', {
 		userId: userId,
 		status: opts?.status ?? null,
 		path: opts?.path ?? null,
 		term: opts?.term ?? null,
+		orientation: opts?.orientation ?? null,
+		sessionRef: opts?.sessionRef ?? null,
 		limit: opts?.limit ?? null
 	});
 }
@@ -124,7 +137,7 @@ export interface AnnotationEntry {
 
 export interface ProfileDocument {
 	meta: {
-		user_id: string;
+		id: string;
 		version: string;
 		updated: string;
 		overall_confidence: number;
@@ -224,16 +237,28 @@ export function rejectObservation(
 
 export function confirmAll(
 	userId: string,
-	fieldPrefix: string
+	fieldPrefix: string,
+	opts?: { orientation?: string; sessionRef?: string }
 ): Promise<OkResult & { confirmed_count: number; fields: string[] }> {
-	return invoke('confirm_all', { userId: userId, fieldPrefix: fieldPrefix });
+	return invoke('confirm_all', {
+		userId: userId,
+		fieldPrefix: fieldPrefix,
+		orientation: opts?.orientation ?? null,
+		sessionRef: opts?.sessionRef ?? null
+	});
 }
 
 export function rejectAll(
 	userId: string,
-	fieldPrefix: string
+	fieldPrefix: string,
+	opts?: { orientation?: string; sessionRef?: string }
 ): Promise<OkResult & { rejected_count: number; fields: string[] }> {
-	return invoke('reject_all', { userId: userId, fieldPrefix: fieldPrefix });
+	return invoke('reject_all', {
+		userId: userId,
+		fieldPrefix: fieldPrefix,
+		orientation: opts?.orientation ?? null,
+		sessionRef: opts?.sessionRef ?? null
+	});
 }
 
 export function clearProfile(

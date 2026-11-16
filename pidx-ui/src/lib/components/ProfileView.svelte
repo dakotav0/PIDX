@@ -129,6 +129,14 @@
 				source: `${d.a.source.orientation} vs ${d.b.source.orientation}`
 			}))
 	);
+	const extraRows = $derived(
+		Object.entries(profile.extra ?? {}).flatMap(([key, fields]) =>
+			listConfirmed(fields, 3).map((o) => ({
+				key,
+				...obsToItem(o)
+			}))
+		)
+	);
 </script>
 
 <!-- Tier toggle -->
@@ -201,6 +209,9 @@
 		{#if show.rich}
 			<ProfileSection title="Signals" items={signalsRows} empty="no confirmed signals" />
 			<ProfileSection title="Annotations" items={annotationRows} empty="no annotations" />
+			{#if extraRows.length > 0}
+				<ProfileSection title="Extra" items={extraRows} empty="" />
+			{/if}
 			{#if deltaRows.length > 0}
 				<ProfileSection title="Open conflicts" items={deltaRows} empty="" />
 			{/if}
